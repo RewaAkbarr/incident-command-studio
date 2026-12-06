@@ -644,7 +644,7 @@ with col_left:
 
     mode = st.radio("Mode Laporan", ["CREATE", "UPDATE"], horizontal=True)
 
-    st.markdown('<div class="field-label">Tim Utama Issue (Divisi DLO / DVO / DTO)</div>', unsafe_allow_html=True)
+    st.markdown('<div class="field-label">Tim Utama Issue (DLO / DVO / DTO)</div>', unsafe_allow_html=True)
     issue_team = st.radio(
         "Tim Utama Issue",
         ["DLO", "DVO", "DTO"],

@@ -20,6 +20,17 @@ def _extract_teams_link(source_text: str) -> str:
     return url_match.group(1).strip() if url_match else ""
 
 
+def _extract_primary_team(source_text: str) -> str:
+    match = re.search(r"\[Metadata Tim Issue:\s*(DVO|DLO|DTO)\]", source_text, re.IGNORECASE)
+    if match:
+        return match.group(1).upper()
+    detected = _detect_teams_from_context(source_text)
+    for t in detected:
+        if t in {"DVO", "DLO", "DTO"}:
+            return t
+    return "DVO"
+
+
 def _clean_attendence_time(line: str) -> str:
     stripped = line.strip()
     match = re.match(r"^([A-Za-z][A-Za-z0-9_-]{1,19})\s*(✅|⏳)?(?:\s*[:：]\s*.*)?$", stripped)
@@ -48,7 +59,37 @@ def _enforce_resolved_state(report_text: str, source_text: str) -> str:
     return "\n".join(out)
 
 
+def _normalize_unknown_rca(report_text: str) -> str:
+    """Pastikan baris RCA berisi 'TBA' saja jika akar masalah belum pasti / masih investigasi."""
+    lines = report_text.splitlines()
+    unknown_markers = re.compile(
+        r"\b(belum\s+(diketahui|ditemukan|ketemu|jelas|pasti|teridentifikasi)|investigasi|menunggu\s+(analisa|hasil|pengecekan|konfirmasi)|open\s+(tiket|ticket|case)|tiket\s+support|tba)\b",
+        re.IGNORECASE,
+    )
+    known_cause_markers = re.compile(
+        r"\b(bad\s+data|timeout|oom|out\s+of\s+memory|deadlock|blocking|full\s+disk|corrupt|expired|permission\s+denied|syntax\s+error|connection\s+refused)\b",
+        re.IGNORECASE,
+    )
+
+    updated = []
+    for line in lines:
+        match = re.match(r"^(\s*RCA\s*:\s*)(.*)$", line, re.IGNORECASE)
+        if match:
+            prefix, val = match.group(1), match.group(2).strip()
+            if not val or val.upper() == "TBA":
+                updated.append(f"{prefix}TBA")
+                continue
+            if unknown_markers.search(val) and not known_cause_markers.search(val):
+                updated.append(f"{prefix}TBA")
+                continue
+        updated.append(line)
+
+    return "\n".join(updated)
+
+
 def _normalize_team_and_support_labels(report_text: str, source_text: str) -> str:
+    primary_team = _extract_primary_team(source_text)
+
     urls: list[str] = []
 
     def _save_url(m: re.Match) -> str:
@@ -110,7 +151,16 @@ def _normalize_team_and_support_labels(report_text: str, source_text: str) -> st
             flags=re.IGNORECASE,
         )
 
-    cleaned = re.sub(r"\b(?!Tim\s+)\b(DVO|DLO)\b", r"Tim \1", cleaned)
+    cleaned = re.sub(
+        r"\bTim\s+(?=(?:melakukan|mengecek|cek|memonitor|monitoring|memastikan|menangani|koordinasi|berkoordinasi|melakukan\s+mitigasi|melakukan\s+pengecekan)\b)",
+        f"Tim {primary_team} ",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+
+    cleaned = re.sub(r"(?<!Tim\s)(?<!tim\s)\b(DVO|DLO)\b", r"Tim \1", cleaned)
+    cleaned = re.sub(r"\b(?:Tim\s+){2,}(DVO|DLO|DTO)\b", r"Tim \1", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\[\s*Tim\s+(DVO|DLO|DTO)\s*\]", r"[\1]", cleaned, flags=re.IGNORECASE)
 
     upper_src = source_text.upper()
     if "CLOUDERA" in upper_src:
@@ -212,7 +262,7 @@ def _filter_attendence_lines(report_text: str, source_text: str) -> str:
             continue
 
         if in_attendence:
-            if stripped.startswith("[") or re.match(r"^link\s+k[o]?ordinasi\s*:", stripped, re.IGNORECASE):
+            if stripped.startswith("[") or re.match(r"^(?:link\s+k[o]?ordinasi|impact\s+deployment)\s*:", stripped, re.IGNORECASE):
                 _flush_missing_teams()
                 in_attendence = False
                 cleaned_lines.append(line)
@@ -244,101 +294,135 @@ def _filter_attendence_lines(report_text: str, source_text: str) -> str:
     return "\n".join(cleaned_lines)
 
 
-def _inject_coordination_link(report_text: str, teams_link: str) -> str:
-    coord_line = f"link kordinasi : {teams_link}" if teams_link else ""
-    lines = [ln for ln in report_text.splitlines() if not re.match(r"^\s*link\s+k[o]?ordinasi\s*:", ln, re.IGNORECASE)]
-
-    if not coord_line:
-        return "\n".join(lines)
-
-    result = []
-    in_attendence = False
-    inserted = False
-
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped.lower().startswith("attendence:"):
-            in_attendence = True
-            result.append(line)
-            continue
-
-        if in_attendence and not inserted:
-            next_stripped = lines[i + 1].strip() if i + 1 < len(lines) else ""
-            is_team_line = bool(re.match(r"^[A-Za-z][A-Za-z0-9_-]{1,19}\s*(✅|⏳)?$", stripped)) or stripped == "-"
-            if is_team_line:
-                result.append(line)
-                if not (re.match(r"^[A-Za-z][A-Za-z0-9_-]{1,19}\s*(✅|⏳)?$", next_stripped) or next_stripped == "-"):
-                    result.extend(["", coord_line])
-                    inserted = True
-                    in_attendence = False
-                continue
-
-            if stripped == "":
-                result.extend(["", coord_line, ""])
-                inserted = True
-                in_attendence = False
-                continue
-
-            result.extend(["", coord_line, "", line])
-            inserted = True
-            in_attendence = False
-            continue
-
-        result.append(line)
-
-    if not inserted:
-        result.extend(["", coord_line])
-
-    return "\n".join(result)
-
-
-def _inject_deployment_impact(report_text: str, impact_enabled: bool, ba_link: str) -> str:
-    if not impact_enabled:
-        return report_text
-
-    clean_link = ba_link.strip()
-    bullets = ["- Impact Deployment: Ya"]
-    if clean_link:
-        bullets.append(f"- Link BA Confluence: {clean_link}")
-
+def _reorder_sections_and_fields(
+    report_text: str,
+    teams_link: str,
+    impact_enabled: bool,
+    ba_link: str,
+) -> str:
+    """Susun urutan bagian secara konsisten dan hilangkan duplikasi link kordinasi / impact deployment."""
     lines = report_text.splitlines()
-    result = []
-    in_service_impacted = False
-    inserted = False
+    header_lines: list[str] = []
+    rca_line = "RCA : TBA"
+    service_lines: list[str] = []
+    resolution_line = "Resolution :"
+    attendence_lines: list[str] = []
+    chronology_lines: list[str] = []
+    extra_lines: list[str] = []
 
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped.lower().startswith("service impacted:"):
-            in_service_impacted = True
-            result.append(line)
+    section = "header"
+    seen_header_top = False
+
+    for raw_line in lines:
+        s = raw_line.strip()
+
+        if re.match(r"^\s*(?:link\s+k[o]?ordinasi|link\s+teams)\s*:", s, re.IGNORECASE):
+            if not teams_link:
+                m_url = re.search(r"https?://\S+", s)
+                if m_url:
+                    teams_link = m_url.group(0).strip()
             continue
 
-        if in_service_impacted and not inserted:
-            next_stripped = lines[i + 1].strip() if i + 1 < len(lines) else ""
-            is_end_of_section = (
-                stripped == ""
-                or stripped.lower().startswith("resolution")
-                or stripped.lower().startswith("attendence:")
-                or stripped.startswith("[")
-            )
-            if stripped.startswith("-"):
-                result.append(line)
-                if next_stripped == "" or next_stripped.lower().startswith("resolution") or next_stripped.startswith("["):
-                    result.extend(bullets)
-                    inserted = True
-                    in_service_impacted = False
+        if re.match(r"^\s*-?\s*(?:impact\s+deployment|link\s+ba\s+confluence)\s*:", s, re.IGNORECASE):
+            continue
+
+        if re.match(r"^\s*RCA\s*:", s, re.IGNORECASE):
+            rca_line = raw_line.strip()
+            section = "rca"
+            continue
+
+        if re.match(r"^\s*service\s+impacted\s*:", s, re.IGNORECASE):
+            section = "service"
+            service_lines = [raw_line.strip()]
+            continue
+
+        if re.match(r"^\s*resolution\s*:", s, re.IGNORECASE):
+            resolution_line = raw_line.strip()
+            section = "resolution"
+            continue
+
+        if re.match(r"^\s*attendence\s*:", s, re.IGNORECASE):
+            section = "attendence"
+            attendence_lines = [raw_line.strip()]
+            continue
+
+        if re.match(r"^\s*\[description/chronology\]\s*$", s, re.IGNORECASE):
+            section = "chronology"
+            chronology_lines = ["[Description/Chronology]"]
+            continue
+
+        if section == "header":
+            if s:
+                seen_header_top = True
+            if seen_header_top:
+                header_lines.append(raw_line)
+        elif section == "service":
+            if s:
+                service_lines.append(raw_line.strip())
+        elif section == "resolution":
+            if s:
+                resolution_line = f"{resolution_line} {s}".strip()
+        elif section == "attendence":
+            if s:
+                attendence_lines.append(_clean_attendence_time(s))
+        elif section == "chronology":
+            chronology_lines.append(raw_line)
+        else:
+            if s:
+                extra_lines.append(raw_line)
+
+    if len(service_lines) == 1:
+        service_lines.append("- -")
+
+    if len(attendence_lines) == 1:
+        attendence_lines.append("-")
+
+    if not chronology_lines:
+        chronology_lines = ["[Description/Chronology]"]
+
+    coord_line = f"link kordinasi : {teams_link}" if teams_link else ""
+    clean_ba = ba_link.strip()
+    impact_line = f"impact deployment : {clean_ba if clean_ba else 'Ya'}" if impact_enabled else ""
+
+    out: list[str] = []
+    out.extend([ln for ln in header_lines if ln.strip()])
+    out.append("")
+    out.append(rca_line)
+    out.append("")
+    out.extend(service_lines)
+    out.append("")
+    out.append(resolution_line)
+
+    if coord_line:
+        out.append("")
+        out.append(coord_line)
+
+    if impact_line:
+        if not coord_line:
+            out.append("")
+        out.append(impact_line)
+
+    out.append("")
+    out.extend(attendence_lines)
+    out.append("")
+
+    cleaned_chrono: list[str] = []
+    for cl in chronology_lines:
+        stripped_cl = cl.strip()
+        if re.match(r"^-\s+", stripped_cl) and cleaned_chrono:
+            prev = cleaned_chrono[-1].strip()
+            if re.match(r"^\[\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2}\]$", prev):
+                cleaned_chrono.append(re.sub(r"^-\s+", "", stripped_cl))
                 continue
-            elif is_end_of_section:
-                result.extend(bullets)
-                inserted = True
-                in_service_impacted = False
+        cleaned_chrono.append(cl)
 
-        result.append(line)
+    out.extend(cleaned_chrono)
 
-    if not inserted:
-        result.extend(bullets)
+    if extra_lines:
+        out.append("")
+        out.extend(extra_lines)
 
-    return "\n".join(result)
+    return "\n".join(out).strip()
 
 
 def generate_incident_notification(
@@ -366,13 +450,13 @@ def generate_incident_notification(
 
     result_text = (response.text or "").strip()
     result_text = _enforce_resolved_state(result_text, combined_source)
+    result_text = _normalize_unknown_rca(result_text)
     result_text = _normalize_team_and_support_labels(result_text, combined_source)
     result_text = _filter_attendence_lines(result_text, combined_source)
-    result_text = _inject_coordination_link(result_text, teams_link)
-    result_text = _inject_deployment_impact(
+    result_text = _reorder_sections_and_fields(
         result_text,
+        teams_link=teams_link,
         impact_enabled=impact_deployment,
         ba_link=ba_confluence_link,
     )
     return result_text
-

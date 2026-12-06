@@ -761,7 +761,7 @@ with col_left:
         height=220,
         placeholder=(
             "Ketik tiap poin diawali tanda '-' (contoh: - koordinasi sama CPO dan RCO...)\n"
-            "Tim divisi (DVO/DTO/DLO) mengikuti checklist, dan kode tim 3 huruf kapital (seperti CPO, RCO, RER, CRO) otomatis masuk ke Attendence."
+            "(seperti CPO, RCO, RER, CRO) otomatis masuk ke Attendence\n."
         ),
     )
 

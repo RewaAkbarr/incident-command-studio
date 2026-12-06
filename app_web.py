@@ -2,6 +2,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 import random
+import re
 from zoneinfo import ZoneInfo
 import streamlit as st
 from generator import generate_incident_notification
@@ -22,6 +23,19 @@ def now_wib_str(fmt: str = "%d/%m/%Y %H:%M") -> str:
 def today_wib_zero_str() -> str:
     """Tanggal hari ini (WIB) dengan jam 00:00."""
     return now_wib().strftime("%d/%m/%Y 00:00")
+
+
+def format_report_header(report_text: str, is_resolved: bool) -> str:
+    """Ubah header INCIDENT NOTIFICATION menjadi INCIDENT REPORT jika status RESOLVED ditandai."""
+    if not report_text or not is_resolved:
+        return report_text
+    return re.sub(
+        r"INCIDENT NOTIFICATION\s*\r?\n=+",
+        "INCIDENT REPORT\n=================",
+        report_text,
+        count=1,
+        flags=re.IGNORECASE,
+    )
 
 
 HISTORY_FILE = Path("incident_history.json")
@@ -83,7 +97,7 @@ st.markdown(
         }
 
         .block-container {
-            padding-top: 1.35rem !important;
+            padding-top: 3.25rem !important;
             padding-bottom: 2.5rem !important;
             max-width: 1460px !important;
         }
@@ -101,6 +115,7 @@ st.markdown(
             border-top: 2px solid #6366f1;
             border-radius: 16px;
             padding: 18px 24px;
+            margin-top: 8px;
             margin-bottom: 20px;
             box-shadow:
                 0 20px 45px rgba(0, 0, 0, 0.5),
@@ -799,25 +814,27 @@ with col_right:
             )
             with st.spinner("Menyusun laporan INCIDENT NOTIFICATION..."):
                 try:
-                    st.session_state.generated_output = generate_incident_notification(
+                    raw_report = generate_incident_notification(
                         raw_points=prepared_points,
                         existing_incident=existing_incident,
                         impact_deployment=impact_deployment,
                         ba_confluence_link=ba_confluence_link,
                     )
+                    st.session_state.generated_output = format_report_header(raw_report, mark_resolved)
                     st.success("Laporan berhasil dibuat! Klik **Simpan ke History File** jika ingin menyimpannya.", icon="✅")
                 except Exception as e:
                     st.error(f"Gagal membuat laporan: {e}", icon="❌")
 
     if st.session_state.generated_output:
+        displayed_output = format_report_header(st.session_state.generated_output, mark_resolved)
         st.caption("Salin langsung dari pojok kanan atas blok laporan atau unduh file teks:")
-        st.code(st.session_state.generated_output, language="text")
+        st.code(displayed_output, language="text")
 
         act_cols = st.columns(2)
         with act_cols[0]:
             if st.button("💾 Simpan ke History File", use_container_width=True):
                 first_line = next(
-                    (ln.strip() for ln in st.session_state.generated_output.splitlines() if ln.strip().startswith("Incident Name:")),
+                    (ln.strip() for ln in displayed_output.splitlines() if ln.strip().startswith("Incident Name:")),
                     f"[{issue_team}] Incident {now_wib_str('%H:%M')}",
                 )
                 save_history_entry(
@@ -828,16 +845,17 @@ with col_right:
                         "job_frequency": job_frequency,
                         "teams_room": st.session_state.assigned_teams_room,
                         "title": first_line.replace("Incident Name:", "").strip(),
-                        "report": st.session_state.generated_output,
+                        "report": displayed_output,
                     }
                 )
                 st.success("Tersimpan ke incident_history.json!", icon="💾")
                 st.rerun()
         with act_cols[1]:
+            download_filename = "incident_report.txt" if mark_resolved else "incident_notification.txt"
             st.download_button(
                 label="⬇️ Unduh (.txt)",
-                data=st.session_state.generated_output,
-                file_name="incident_notification.txt",
+                data=displayed_output,
+                file_name=download_filename,
                 mime="text/plain",
                 use_container_width=True,
             )

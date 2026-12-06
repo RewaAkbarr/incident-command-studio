@@ -2,17 +2,12 @@ from datetime import datetime
 import json
 from pathlib import Path
 import random
-import streamlit as st
-from generator import generate_incident_notification
-from datetime import datetime
-import json
-from pathlib import Path
-import random
 from zoneinfo import ZoneInfo
 import streamlit as st
 from generator import generate_incident_notification
 
 WIB_TZ = ZoneInfo("Asia/Jakarta")
+
 
 def now_wib() -> datetime:
     """Ambil waktu saat ini dalam zona waktu WIB (Asia/Jakarta)."""
@@ -27,6 +22,7 @@ def now_wib_str(fmt: str = "%d/%m/%Y %H:%M") -> str:
 def today_wib_zero_str() -> str:
     """Tanggal hari ini (WIB) dengan jam 00:00."""
     return now_wib().strftime("%d/%m/%Y 00:00")
+
 
 HISTORY_FILE = Path("incident_history.json")
 
@@ -484,7 +480,7 @@ def _point_key(index: int, line: str) -> str:
 
 def sync_point_timestamps(text: str | None = None):
     current_text = st.session_state.get("raw_points_input", "") if text is None else text
-    now_str = datetime.now().strftime("%d/%m/%Y %H:%M")
+    now_str = now_wib_str("%d/%m/%Y %H:%M")
     lines = current_text.splitlines()
     updated_map = {}
 
@@ -504,8 +500,8 @@ def sync_point_timestamps(text: str | None = None):
 
 
 def get_point_recap(text: str, use_detected_time: bool) -> list[tuple[int, str, str]]:
-    now_str = datetime.now().strftime("%d/%m/%Y %H:%M")
-    today_zero_str = datetime.now().strftime("%d/%m/%Y 00:00")
+    now_str = now_wib_str("%d/%m/%Y %H:%M")
+    today_zero_str = today_wib_zero_str()
     recap = []
     point_idx = 0
 
@@ -543,8 +539,8 @@ def build_points_payload(
     impact_deployment: bool,
     ba_confluence_link: str,
 ) -> str:
-    now_str = datetime.now().strftime("%d/%m/%Y %H:%M")
-    today_zero_str = datetime.now().strftime("%d/%m/%Y 00:00")
+    now_str = now_wib_str("%d/%m/%Y %H:%M")
+    today_zero_str = today_wib_zero_str()
     result_lines = []
     point_idx = 0
 
@@ -592,7 +588,7 @@ def build_points_payload(
     return "\n".join(result_lines)
 
 
-today_str = datetime.now().strftime("%d/%m/%Y")
+today_str = now_wib_str("%d/%m/%Y")
 history_items = load_history()
 history_count = len(history_items)
 
@@ -822,11 +818,11 @@ with col_right:
             if st.button("💾 Simpan ke History File", use_container_width=True):
                 first_line = next(
                     (ln.strip() for ln in st.session_state.generated_output.splitlines() if ln.strip().startswith("Incident Name:")),
-                    f"[{issue_team}] Incident {datetime.now().strftime('%H:%M')}",
+                    f"[{issue_team}] Incident {now_wib_str('%H:%M')}",
                 )
                 save_history_entry(
                     {
-                        "saved_at": datetime.now().strftime("%d/%m/%Y %H:%M:%S"),
+                        "saved_at": now_wib_str("%d/%m/%Y %H:%M:%S"),
                         "date": today_str,
                         "team": issue_team,
                         "job_frequency": job_frequency,

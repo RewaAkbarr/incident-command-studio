@@ -4,6 +4,29 @@ from pathlib import Path
 import random
 import streamlit as st
 from generator import generate_incident_notification
+from datetime import datetime
+import json
+from pathlib import Path
+import random
+from zoneinfo import ZoneInfo
+import streamlit as st
+from generator import generate_incident_notification
+
+WIB_TZ = ZoneInfo("Asia/Jakarta")
+
+def now_wib() -> datetime:
+    """Ambil waktu saat ini dalam zona waktu WIB (Asia/Jakarta)."""
+    return datetime.now(WIB_TZ)
+
+
+def now_wib_str(fmt: str = "%d/%m/%Y %H:%M") -> str:
+    """Format waktu WIB saat ini."""
+    return now_wib().strftime(fmt)
+
+
+def today_wib_zero_str() -> str:
+    """Tanggal hari ini (WIB) dengan jam 00:00."""
+    return now_wib().strftime("%d/%m/%Y 00:00")
 
 HISTORY_FILE = Path("incident_history.json")
 

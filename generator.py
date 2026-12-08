@@ -1,5 +1,7 @@
 import os
+import random
 import re
+import time
 from google import genai
 from google.genai import types
 from prompts import SYSTEM_INSTRUCTION, build_user_prompt
@@ -10,6 +12,64 @@ DTO_PARTNER_PLATFORMS = [
     ("tidb", "Rekan TiDB"),
     ("kafka", "Rekan Kafka"),
 ]
+
+FALLBACK_GEMINI_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.0-flash",
+]
+
+
+def _is_transient_api_error(exc: Exception) -> bool:
+    msg = str(exc).upper()
+    transient_markers = (
+        "503",
+        "UNAVAILABLE",
+        "HIGH DEMAND",
+        "429",
+        "RESOURCE_EXHAUSTED",
+        "500",
+        "INTERNAL",
+        "DEADLINE_EXCEEDED",
+        "TIMEOUT",
+        "CONNECTION",
+    )
+    return any(marker in msg for marker in transient_markers)
+
+
+def _generate_with_retry_and_fallback(
+    client: genai.Client,
+    primary_model: str,
+    prompt: str,
+    config: types.GenerateContentConfig,
+):
+    candidate_models: list[str] = []
+    for m in [primary_model, *FALLBACK_GEMINI_MODELS]:
+        cleaned_m = (m or "").strip()
+        if cleaned_m and cleaned_m not in candidate_models:
+            candidate_models.append(cleaned_m)
+
+    last_exc: Exception | None = None
+    for model_idx, current_model in enumerate(candidate_models):
+        max_attempts = 3 if model_idx == 0 else 2
+        for attempt in range(max_attempts):
+            try:
+                return client.models.generate_content(
+                    model=current_model,
+                    contents=prompt,
+                    config=config,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if not _is_transient_api_error(exc):
+                    raise
+                if attempt < max_attempts - 1:
+                    delay = (1.2 * (2 ** attempt)) + random.uniform(0.1, 0.5)
+                    time.sleep(delay)
+
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("Gagal menghubungi model AI.")
 
 
 def _extract_teams_link(source_text: str) -> str:
@@ -439,13 +499,15 @@ def generate_incident_notification(
     teams_link = _extract_teams_link(combined_source)
 
     prompt = build_user_prompt(raw_points=raw_points, existing_incident=existing_incident)
-    response = client.models.generate_content(
-        model=model_name,
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
-            temperature=0.2,
-        ),
+    config = types.GenerateContentConfig(
+        system_instruction=SYSTEM_INSTRUCTION,
+        temperature=0.2,
+    )
+    response = _generate_with_retry_and_fallback(
+        client=client,
+        primary_model=model_name,
+        prompt=prompt,
+        config=config,
     )
 
     result_text = (response.text or "").strip()

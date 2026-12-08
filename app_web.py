@@ -50,16 +50,552 @@ def normalize_resolved_timestamp(raw_val: str, mode: str, captured_ts: str) -> s
 
 
 def format_report_header(report_text: str, is_resolved: bool) -> str:
-    """Ubah header INCIDENT NOTIFICATION menjadi INCIDENT REPORT jika status RESOLVED ditandai."""
-    if not report_text or not is_resolved:
+    """Pastikan INCIDENT REPORT hanya muncul saat mark_resolved aktif; selain itu tetap INCIDENT NOTIFICATION."""
+    if not report_text:
         return report_text
-    return re.sub(
-        r"INCIDENT NOTIFICATION\s*\r?\n=+",
-        "INCIDENT REPORT\n=================",
-        report_text,
-        count=1,
+
+    target_header = "INCIDENT REPORT\n=================" if is_resolved else "INCIDENT NOTIFICATION\n======================="
+    pattern = r"^\s*INCIDENT\s+(?:NOTIFICATION|REPORT)\s*\r?\n=+"
+    if re.search(pattern, report_text, flags=re.IGNORECASE | re.MULTILINE):
+        return re.sub(pattern, target_header, report_text, count=1, flags=re.IGNORECASE | re.MULTILINE)
+
+    return f"{target_header}\n{report_text.lstrip()}"
+
+
+def _clean_raw_points_for_analysis(raw_points: str, fallback_text: str = "") -> list[str]:
+    """Ambil daftar poin temuan mentah bersih (tanpa tag metadata internal)."""
+    points: list[str] = []
+    source = raw_points.strip() if (raw_points or "").strip() else (fallback_text or "")
+    for line in source.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        if s.startswith("[Metadata ") and s.endswith("]"):
+            continue
+        s_clean = re.sub(r"\s*\[(?:Waktu catat|Waktu default):[^\]]+\]\s*$", "", s)
+        s_clean = re.sub(r"^-+\s*", "", s_clean).strip()
+        if s_clean:
+            points.append(s_clean)
+    return points
+
+
+def _clean_service_token(svc: str) -> str:
+    """Bersihkan akhiran '-nya' / 'nya' atau tanda baca berlebih dari nama service."""
+    cleaned = (svc or "").strip(" ,;:-")
+    if re.search(r"[a-z0-9]nya$", cleaned, flags=re.IGNORECASE):
+        cleaned = re.sub(r"nya$", "", cleaned, flags=re.IGNORECASE).rstrip("-")
+    return cleaned
+
+
+def refine_incident_name(report_text: str, raw_points: str, issue_team: str, job_frequency: str) -> str:
+    """Fokuskan Incident Name ke satu inti masalah utama dan service terdampak tanpa akhiran 'nya'."""
+    if not report_text:
+        return report_text
+
+    m_name = re.search(r"^(\s*Incident\s+Name\s*:\s*)(.+)$", report_text, flags=re.MULTILINE | re.IGNORECASE)
+    if not m_name:
+        return report_text
+
+    prefix_label = m_name.group(1)
+    current_name = m_name.group(2).strip()
+    pts = _clean_raw_points_for_analysis(raw_points, fallback_text=report_text)
+    combined = " ".join(pts).lower()
+
+    team_prefix = build_title_prefix(issue_team or "DLO", job_frequency or "Tidak Ditampilkan")
+    m_existing_prefix = re.match(r"^(\[(?:DLO|DVO|DTO)\](?:\s*\[(?:DLY|MTH)\])?)\s*[-:]?\s*(.*)$", current_name, flags=re.IGNORECASE)
+    effective_prefix = m_existing_prefix.group(1).upper() if m_existing_prefix else team_prefix
+    if job_frequency == "Daily" and "[DLY]" not in effective_prefix:
+        effective_prefix = f"{effective_prefix} [DLY]".strip()
+    elif job_frequency == "Monthly" and "[MTH]" not in effective_prefix:
+        effective_prefix = f"{effective_prefix} [MTH]".strip()
+
+    service_match = re.search(
+        r"\b([a-zA-Z0-9]+(?:-[a-zA-Z0-9]+){1,})\b",
+        f"{' '.join(pts)} {current_name}",
+    )
+    impacted_service = ""
+    if service_match:
+        cand = _clean_service_token(service_match.group(1))
+        if cand and not re.fullmatch(r"\d{1,3}(?:-\d{1,3}){3}", cand):
+            impacted_service = cand
+
+    if not impacted_service:
+        m_svc_line = re.search(r"^\s*Service\s+Impacted\s*:\s*(.+)$", report_text, flags=re.MULTILINE | re.IGNORECASE)
+        if m_svc_line:
+            svc_val = m_svc_line.group(1).lstrip("-").strip()
+            svc_val = re.sub(r"^Microservice\s+", "", svc_val, flags=re.IGNORECASE).strip()
+            svc_val = _clean_service_token(svc_val.split(",")[0].strip())
+            if svc_val and svc_val.lower() not in {"-", "tba", "n/a"}:
+                impacted_service = svc_val
+
+    err_code_match = re.search(r"\berror\s*(?:rate\s*)?(\d{3})\b", combined, flags=re.IGNORECASE)
+    if err_code_match:
+        code_num = err_code_match.group(1)
+        if any(w in combined for w in ["kenaikan", "lonjakan", "naik", "error rate"]):
+            core_issue = f"Kenaikan error rate {code_num}"
+        else:
+            core_issue = f"Error {code_num}"
+    elif "lonjakan transaksi" in combined:
+        core_issue = "Lonjakan transaksi"
+    elif "lonjakan traffic" in combined or "high traffic" in combined:
+        core_issue = "Lonjakan traffic"
+    elif "anomali durasi" in combined:
+        core_issue = "Anomali durasi proses"
+    elif "slow query" in combined or "query berjalan lambat" in combined or "lambatnya query" in combined:
+        core_issue = "Query berjalan lambat"
+    elif "timeout" in combined:
+        core_issue = "Timeout koneksi"
+    else:
+        raw_body = m_existing_prefix.group(2).strip() if m_existing_prefix else current_name
+        raw_body = re.sub(r"\s+(?:akibat|karena|yang\s+menyebabkan|pada\s+layanan)\b.*$", "", raw_body, flags=re.IGNORECASE).strip()
+        if impacted_service:
+            raw_body = re.sub(rf"\b{re.escape(impacted_service)}(?:nya)?\b", "", raw_body, flags=re.IGNORECASE).strip(" -–—")
+        raw_body = re.sub(r"(?:nya)\b", "", raw_body, flags=re.IGNORECASE).strip(" -–—")
+        core_issue = raw_body or "Gangguan layanan"
+
+    core_issue = re.sub(r"\s+nya\b", "", core_issue, flags=re.IGNORECASE).strip()
+
+    if impacted_service and impacted_service.lower() not in core_issue.lower():
+        focused_name = f"{effective_prefix} - {core_issue} {impacted_service}".strip()
+    else:
+        focused_name = f"{effective_prefix} - {core_issue}".strip()
+
+    return report_text[:m_name.start()] + prefix_label + focused_name + report_text[m_name.end():]
+
+
+def normalize_service_impacted(report_text: str) -> str:
+    """Pastikan setiap item pada Service Impacted yang berkaitan dengan datahub diawali 'Microservice ' tanpa kata ganda 'service'."""
+    if not report_text:
+        return report_text
+
+    lines = report_text.splitlines()
+    in_svc = False
+    out: list[str] = []
+
+    for ln in lines:
+        s = ln.strip()
+        if re.match(r"^Service\s+Impacted\s*:\s*$", s, flags=re.IGNORECASE):
+            in_svc = True
+            out.append(ln)
+            continue
+
+        if in_svc:
+            if not s:
+                out.append(ln)
+                continue
+            if not s.startswith("-") and re.match(r"^[A-Za-z0-9_ /-]+\s*:\s*\S", s):
+                in_svc = False
+                out.append(ln)
+                continue
+
+            m_bullet = re.match(r"^(\s*-\s*)(.+)$", ln)
+            lead = m_bullet.group(1) if m_bullet else "  - "
+            raw_val = m_bullet.group(2).strip() if m_bullet else s
+            val = _clean_service_token(raw_val)
+            val = re.sub(r"^(?:Microservice\s+)?(?:service\s+)?", "", val, flags=re.IGNORECASE).strip()
+            if "datahub" in val.lower():
+                val = f"Microservice {val}"
+            out.append(f"{lead}{val}")
+            continue
+
+        out.append(ln)
+
+    return "\n".join(out)
+
+
+def _dedupe_team_tokens(text: str) -> str:
+    """Hilangkan pengulangan dan tanda kurung ganda seperti 'Tim DTO (Tim DTO)', 'Tim CPO Tim CPO', dll."""
+    res = text
+    res = re.sub(
+        r"\b(Tim\s+(?:DTO|CPO|CNO|DLO|DVO|CRO|RCO|RER))\s*\(\s*(?:Tim\s+)?(?:DTO|CPO|CNO|DLO|DVO|CRO|RCO|RER)\s*\)",
+        r"\1",
+        res,
         flags=re.IGNORECASE,
     )
+    res = re.sub(
+        r"\b(DTO|CPO|CNO|DLO|DVO|CRO|RCO|RER)\s*\(\s*(?:Tim\s+)?\1\s*\)",
+        r"Tim \1",
+        res,
+        flags=re.IGNORECASE,
+    )
+    res = re.sub(
+        r"\b(Tim\s+(?:DTO|CPO|CNO|DLO|DVO|CRO|RCO|RER))(?:\s+\1)+\b",
+        r"\1",
+        res,
+        flags=re.IGNORECASE,
+    )
+    res = re.sub(
+        r"\bTim\s+Tim\s+(DTO|CPO|CNO|DLO|DVO|CRO|RCO|RER)\b",
+        r"Tim \1",
+        res,
+        flags=re.IGNORECASE,
+    )
+    return res
+
+
+def _polish_formal_engineer_text(text: str) -> str:
+    """Rapikan frasa teknis agar lebih formal, jelas, dan natural tanpa pengulangan atau susunan kata rancu."""
+    res = text
+
+    res = re.sub(
+        r"\b(?:Tim\s+)?(?:DTO|DBA)\s*\(\s*database\s*/\s*server\s*\)",
+        "Tim DTO",
+        res,
+        flags=re.IGNORECASE,
+    )
+    res = re.sub(r"\(\s*database\s*/\s*server\s*\)", "", res, flags=re.IGNORECASE)
+    res = re.sub(r"\bdatabase/server\b", "Tim DTO", res, flags=re.IGNORECASE)
+    res = re.sub(r"\bTim\s+DBA\b", "Tim DTO", res, flags=re.IGNORECASE)
+    res = re.sub(r"\bDBA\b", "Tim DTO", res, flags=re.IGNORECASE)
+
+    res = _dedupe_team_tokens(res)
+
+    res = re.sub(r"\brestart\s+(?:Tim\s+)?(DTO|CPO|CNO|DLO|DVO|CRO|RCO|RER)\s+pada\s+server\b", "restart server", res, flags=re.IGNORECASE)
+    res = re.sub(r"\brestart\s+(?:Tim\s+)?(DTO|CPO|CNO|DLO|DVO|CRO|RCO|RER)\s+server\b", "restart server", res, flags=re.IGNORECASE)
+    res = re.sub(r"\b(?:Tim\s+)?(DTO|CPO|CNO|DLO|DVO|CRO|RCO|RER)\s+server\s+di-?restart\b", "server di-restart", res, flags=re.IGNORECASE)
+    res = re.sub(r"\bpada\s+(?:Tim\s+)?(DTO|CPO|CNO|DLO|DVO|CRO|RCO|RER)\s+server\b", "pada server", res, flags=re.IGNORECASE)
+    res = re.sub(r"\bserver\s+(?:Tim\s+)?(DTO|CPO|CNO|DLO|DVO|CRO|RCO|RER)\b", "server", res, flags=re.IGNORECASE)
+
+    for code in ["DTO", "CPO", "CNO"]:
+        res = re.sub(rf"(?<!\bTim\s)\b{code}\b", f"Tim {code}", res)
+
+    res = _dedupe_team_tokens(res)
+
+    res = re.sub(
+        r"\b(?:dipastikan\s+)?kondisi\s+server\s+aman\b",
+        "kondisi server pada sisi resource dan status layanan terpantau aman",
+        res,
+        flags=re.IGNORECASE,
+    )
+    res = re.sub(
+        r"\b(?:dan\s+)?jaringan\s+(?:dipastikan\s+)?aman\b",
+        "dan jaringan pada sisi konektivitas serta jalur antar node terpantau aman",
+        res,
+        flags=re.IGNORECASE,
+    )
+
+    return res
+
+
+def normalize_dto_and_attendance(report_text: str, raw_points: str, issue_team: str) -> str:
+    """
+    Pastikan:
+    1. Blok Attendence/Attendance TIDAK PERNAH memakai kata 'Tim' (contoh: CPO ✅, CNO ✅, DVO ✅, DTO ✅).
+    2. Di luar blok Attendence, penyebutan DTO, CPO, dan CNO memakai awalan 'Tim ' secara formal tanpa duplikasi.
+    3. Label '(Database/Server)' dibersihkan dan 'DBA' diarahkan ke 'DTO' / 'Tim DTO'.
+    """
+    if not report_text:
+        return report_text
+
+    text = report_text
+    raw_has_dba = bool(re.search(r"\bDBA\b", raw_points or "", flags=re.IGNORECASE))
+    text_has_dba = bool(re.search(r"\bDBA\b", text, flags=re.IGNORECASE))
+
+    lines = text.splitlines()
+    in_attendance = False
+    new_lines: list[str] = []
+    seen_att_codes: set[str] = set()
+    need_dto_in_att = raw_has_dba or text_has_dba or ((issue_team or "").upper() == "DTO")
+
+    for ln in lines:
+        stripped = ln.strip()
+        if re.match(r"^Attenden[ce]e\s*:\s*$", stripped, flags=re.IGNORECASE):
+            in_attendance = True
+            seen_att_codes = set()
+            new_lines.append(ln)
+            continue
+
+        if in_attendance:
+            if not stripped or stripped.startswith("[") or re.match(r"^[A-Za-z][A-Za-z0-9 _/-]+\s*:\s*\S", stripped):
+                if need_dto_in_att and "DTO" not in seen_att_codes:
+                    insert_pos = len(new_lines)
+                    while insert_pos > 0 and not new_lines[insert_pos - 1].strip():
+                        insert_pos -= 1
+                    new_lines.insert(insert_pos, "DTO ✅")
+                    seen_att_codes.add("DTO")
+                in_attendance = False
+            else:
+                cleaned_att = re.sub(r"^(?:\s*Tim\s+)+", "", stripped, flags=re.IGNORECASE)
+                cleaned_att = re.sub(r"\([^)]*\)", "", cleaned_att).strip()
+
+                m_att = re.match(r"^([A-Za-z0-9_-]+)(?:\s+(.*))?$", cleaned_att)
+                if m_att:
+                    code_clean = m_att.group(1).strip().upper()
+                    if code_clean == "DBA":
+                        code_clean = "DTO"
+                    if code_clean in seen_att_codes:
+                        continue
+                    seen_att_codes.add(code_clean)
+                    rest = (m_att.group(2) or "").strip()
+                    rest = re.sub(r"^(?:Tim\s+)+", "", rest, flags=re.IGNORECASE).strip()
+                    if "✅" in rest:
+                        new_lines.append(f"{code_clean} {rest}")
+                    elif rest:
+                        new_lines.append(f"{code_clean} {rest} ✅")
+                    else:
+                        new_lines.append(f"{code_clean} ✅")
+                    continue
+
+                new_lines.append(cleaned_att)
+                continue
+
+        polished_ln = _polish_formal_engineer_text(ln)
+        if polished_ln and polished_ln[0].islower() and not re.match(r"^(?:link\s+koordinasi)\b", polished_ln, flags=re.IGNORECASE):
+            polished_ln = polished_ln[0].upper() + polished_ln[1:]
+        new_lines.append(polished_ln)
+
+    if in_attendance and need_dto_in_att and "DTO" not in seen_att_codes:
+        new_lines.append("DTO ✅")
+
+    return "\n".join(new_lines)
+
+
+def refine_analytical_rca(report_text: str, raw_points: str) -> str:
+    """
+    Analisis kausal formal berbasis poin temuan mentah:
+    Menghubungkan pemicu teknis dengan target/service terdampak dan status penanganan terkini.
+    """
+    if not report_text:
+        return report_text
+
+    pts = _clean_raw_points_for_analysis(raw_points, fallback_text=report_text)
+    combined = " ".join(pts).lower()
+
+    m_rca = re.search(r"^(\s*RCA\s*:\s*)(.+)$", report_text, flags=re.MULTILINE | re.IGNORECASE)
+    if not m_rca:
+        return report_text
+
+    prefix = m_rca.group(1)
+    current_rca = m_rca.group(2).strip()
+
+    is_shallow = (
+        not current_rca
+        or current_rca.upper().startswith("TBA")
+        or bool(re.fullmatch(r"timeout\s+pada\s+node\s+\S+\s+yang\s+digunakan\s+oleh\s+.+\.?$", current_rca.strip(), flags=re.IGNORECASE))
+    )
+    if not is_shallow and len(current_rca) >= 75:
+        return _dedupe_team_tokens(report_text)
+
+    specific_nodes = re.findall(r"\b[a-zA-Z]{2,}[a-zA-Z0-9_-]*[0-9]+[a-zA-Z0-9_-]*\b", " ".join(pts))
+    target_entities: list[str] = []
+    for ent in specific_nodes:
+        if ent.lower() not in {"p1", "p2", "p3", "wib"} and ent not in target_entities:
+            target_entities.append(ent)
+
+    triggers: list[str] = []
+    if any(k in combined for k in ["lonjakan transaksi", "lonjakan traffic", "high traffic", "spike", "burst", "antrian", "queue", "overload"]):
+        triggers.append("lonjakan beban transaksi/traffic")
+    if any(k in combined for k in ["timeout", "error 408", "408", "gagal koneksi", "connection refused", "connection reset", "unreachable", "konektivitas"]):
+        triggers.append("gangguan/timeout respons layanan atau jaringan")
+    if any(k in combined for k in ["lepas", "disconnect", "agent", "service down", "stopped", "dead", "crash", "restart"]):
+        triggers.append("terputusnya atau perlunya restart layanan/agent")
+    if any(k in combined for k in ["lock", "deadlock", "slow query", "query", "tablespace", "disk", "memory", "cpu"]):
+        triggers.append("penurunan performa query atau saturasi resource")
+    if any(k in combined for k in ["retry", "anomali durasi", "durasi", "latency", "lambat", "delay"]):
+        triggers.append("latensi atau anomali durasi eksekusi")
+
+    resolved_signal = any(k in combined for k in ["normal", "berhasil", "aman", "selesai", "rerun berhasil", "resolved", "recovered", "mulai turun"])
+    tba_signal = any(k in combined for k in ["tiket", "support", "investigasi", "pengecekan lanjutan", "belum diketahui", "tba"])
+
+    entity_str = f" pada {', '.join(target_entities[:2])}" if target_entities else ""
+    cause_chain = " serta ".join(triggers[:2]) if triggers else "gangguan operasional yang teridentifikasi berdasarkan kronologi kejadian"
+
+    if resolved_signal and not tba_signal:
+        analytical_rca = (
+            f"Terjadi {cause_chain}{entity_str} yang memicu gangguan layanan "
+            f"dan dalam pengecekan lebih lanjut."
+        )
+    elif tba_signal:
+        analytical_rca = (
+            f"Terindikasi {cause_chain}{entity_str} yang berdampak pada layanan "
+            f"dalam pengecekan lebih lanjut."
+        )
+    else:
+        analytical_rca = (
+            f"Terjadi {cause_chain}{entity_str} yang berdampak pada performa layanan "
+            f"dalam pengecekan lebih lanjut."
+        )
+
+    updated = report_text[:m_rca.start()] + prefix + analytical_rca + report_text[m_rca.end():]
+    return _dedupe_team_tokens(updated)
+
+
+def ensure_rca_follow_up_phrase(report_text: str) -> str:
+    """Pastikan RCA yang masih dalam analisa/belum pasti memuat frasa 'dalam pengecekan lebih lanjut'."""
+    if not report_text:
+        return report_text
+
+    def _repl(m: re.Match) -> str:
+        prefix = m.group(1)
+        val = m.group(2).strip().rstrip(".")
+        if not val:
+            return f"{prefix}TBA dalam pengecekan lebih lanjut."
+        if "dalam pengecekan lebih lanjut" in val.lower():
+            return f"{prefix}{val}."
+        if re.search(r"\b(tba|belum\s+(?:diketahui|pasti|jelas|terkonfirmasi)|investigasi|menunggu|memicu|lambat|slow\s+query|lonjakan|blocking)\b", val, flags=re.IGNORECASE):
+            return f"{prefix}{val} dalam pengecekan lebih lanjut."
+        return f"{prefix}{val}."
+
+    return re.sub(r"^(\s*RCA\s*:\s*)(.+)$", _repl, report_text, flags=re.MULTILINE | re.IGNORECASE)
+
+
+def format_resolution_bullets(report_text: str) -> str:
+    """Pastikan header 'Resolution :' baku dan setiap tindakan berada di baris bullet ('- ') terpisah."""
+    if not report_text:
+        return report_text
+
+    lines = report_text.splitlines()
+    out: list[str] = []
+    i = 0
+
+    while i < len(lines):
+        line = lines[i]
+        if re.match(r"^\s*-?\s*Resolution\s*:?\s*(.*)$", line, flags=re.IGNORECASE):
+            m = re.match(r"^\s*-?\s*Resolution\s*:?\s*(.*)$", line, flags=re.IGNORECASE)
+            inline_val = (m.group(1) if m else "").strip()
+            collected: list[str] = []
+            if inline_val:
+                collected.append(inline_val)
+
+            i += 1
+            while i < len(lines):
+                nxt = lines[i].strip()
+                if not nxt:
+                    break
+                if re.match(
+                    r"^(?:Link\s+k[o]?ordinasi|Attendence|Attendance|Service\s+Impacted|RCA\s*:|\[Description/Chronology\])",
+                    nxt,
+                    flags=re.IGNORECASE,
+                ):
+                    break
+                collected.append(nxt)
+                i += 1
+
+            raw_blob = " ".join(collected).strip()
+            raw_segments = re.split(r"\s+-\s+|\n\s*-\s*", raw_blob)
+            segments: list[str] = []
+            for seg in raw_segments:
+                s_clean = seg.lstrip("-").strip(" ,;.")
+                if not s_clean:
+                    continue
+                sub_parts = re.split(
+                    r"\)\s+(?=(?:Tim\s+(?:CPO|CNO|DTO|DVO|DLO)\b|melakukan\s+tuning\b))",
+                    s_clean,
+                    flags=re.IGNORECASE,
+                )
+                for idx_sp, sp in enumerate(sub_parts):
+                    sp_norm = sp.strip(" ,;.")
+                    if idx_sp == 0 and "(" in sp_norm and ")" not in sp_norm:
+                        sp_norm = sp_norm + ")"
+                    if sp_norm:
+                        segments.append(sp_norm)
+
+            bullets: list[str] = []
+            for chunk in segments:
+                if re.search(r"\bTim\s+CPO\b", chunk, flags=re.IGNORECASE) and re.search(r"\btuning\b", chunk, flags=re.IGNORECASE):
+                    cpo_part = re.sub(
+                        r"(?:\s+(?:serta|dan))?\s*(?:melakukan\s+)?tuning\s+query.*$",
+                        "",
+                        chunk,
+                        flags=re.IGNORECASE,
+                    ).strip(" ,;.")
+                    if cpo_part:
+                        bullets.append(_dedupe_team_tokens(cpo_part))
+                    bullets.append("Tim DTO melakukan tuning query pada store procedure")
+                    continue
+
+                if re.search(r"\btuning\b", chunk, flags=re.IGNORECASE) and not re.search(
+                    r"\bTim\s+(?:DTO|DLO|DVO|CNO)\b", chunk, flags=re.IGNORECASE
+                ):
+                    if re.search(r"store\s+procedure", chunk, flags=re.IGNORECASE):
+                        bullets.append("Tim DTO melakukan tuning query pada store procedure")
+                    else:
+                        bullets.append("Tim DTO melakukan tuning query")
+                    continue
+
+                bullets.append(_dedupe_team_tokens(chunk))
+
+            dedup_bullets: list[str] = []
+            for b in bullets:
+                if b and (not dedup_bullets or dedup_bullets[-1].lower() != b.lower()):
+                    dedup_bullets.append(b)
+
+            out.append("Resolution :")
+            for b in dedup_bullets:
+                out.append(f"- {b}")
+            continue
+
+        out.append(line)
+        i += 1
+
+    return "\n".join(out)
+
+
+def refine_dto_sql_chronology(report_text: str, raw_points: str) -> str:
+    """
+    Rapikan narasi pengecekan Tim DTO pada SQL Server / store procedure agar menjelaskan
+    komponen yang aman/tidak ditemukan serta hasil simulasi/tuning secara jelas dan detail.
+    """
+    if not report_text:
+        return report_text
+
+    pts_list = _clean_raw_points_for_analysis(raw_points, fallback_text=report_text)
+    pts_text = " ".join(pts_list).lower()
+
+    is_sql_dto_case = bool(
+        re.search(r"\b(sql\s*server|store\s*procedure|sp_|dto|dba|blocking\s+session|semaphore|locking|latency)\b", pts_text)
+    )
+    if not is_sql_dto_case:
+        return report_text
+
+    dur_match = re.search(r"\b(\d+(?:[.,]\d+)?\s*(?:detik|menit|s|sec))\b", pts_text, flags=re.IGNORECASE)
+    dur_str = dur_match.group(1) if dur_match else ""
+    has_tuning = bool(re.search(r"\btuning\b", pts_text, flags=re.IGNORECASE))
+    has_sp = bool(re.search(r"\b(store\s*procedure|sp_)\b", pts_text, flags=re.IGNORECASE))
+
+    lines = report_text.splitlines()
+    out: list[str] = []
+    for ln in lines:
+        s = ln.strip()
+        if (
+            not s.startswith("[")
+            and re.search(r"\b(?:pengecekan|pengujian|test)\b.*\b(?:tim\s+dto|store\s+procedure|sql\s*server)\b", s, flags=re.IGNORECASE)
+        ):
+            if has_sp:
+                dur_part = f" ternyata mencapai {dur_str}" if dur_str else " berjalan lambat"
+                tune_part = " dan dilakukan tuning oleh Tim DTO" if has_tuning else ""
+                s = (
+                    "Dari pengecekan Tim DTO untuk CPU dan memory terpantau aman, "
+                    "tidak ada juga disk latency serta tidak ada blocking session, resource semaphore, maupun DB locking. "
+                    f"Setelah disimulasikan, store procedure{dur_part}{tune_part}."
+                )
+        out.append(s)
+
+    return "\n".join(out)
+
+
+def post_process_incident_report(
+    report_text: str,
+    raw_points: str,
+    issue_team: str,
+    mark_resolved: bool,
+    job_frequency: str = "Tidak Ditampilkan",
+) -> str:
+    """Pipeline post-processing untuk header, judul terfokus, service impacted, tim DTO/CPO/CNO, dan RCA."""
+    formatted = format_report_header(report_text, mark_resolved)
+    focused_name = refine_incident_name(
+        formatted,
+        raw_points=raw_points,
+        issue_team=issue_team,
+        job_frequency=job_frequency,
+    )
+    svc_normalized = normalize_service_impacted(focused_name)
+    cleaned_teams = normalize_dto_and_attendance(svc_normalized, raw_points=raw_points, issue_team=issue_team)
+    analyzed = refine_analytical_rca(cleaned_teams, raw_points=raw_points)
+    analyzed = ensure_rca_follow_up_phrase(analyzed)
+    analyzed = format_resolution_bullets(analyzed)
+    analyzed = refine_dto_sql_chronology(analyzed, raw_points=raw_points)
+    return format_report_header(analyzed, mark_resolved)
 
 
 HISTORY_FILE = Path("incident_history.json")
@@ -92,39 +628,52 @@ st.set_page_config(
 st.markdown(
     """
     <style>
-        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+        @import url('https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,600;0,700;1,500&family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
 
         :root {
-            --bg-obsidian: #050814;
-            --bg-elevated: #0b1124;
-            --bg-surface: rgba(13, 20, 42, 0.78);
-            --border-subtle: rgba(139, 92, 246, 0.22);
-            --border-cyan: rgba(34, 211, 238, 0.34);
-            --text-primary: #f8fafc;
-            --text-secondary: #94a3b8;
-            --accent-purple: #8b5cf6;
-            --accent-indigo: #6366f1;
-            --accent-cyan: #22d3ee;
-            --accent-pink: #ec4899;
-            --accent-emerald: #10b981;
+            --bg-abyss: #0c1f2d;
+            --bg-deep-teal: #15364a;
+            --bg-card-dark: rgba(15, 39, 54, 0.84);
+            --bg-card-elevated: rgba(23, 55, 74, 0.9);
+            --bg-sand-pill: #f6efe4;
+            --text-cream: #fcf8f2;
+            --text-sand: #dce7ef;
+            --text-muted: #93afc2;
+            --accent-terracotta: #d9483b;
+            --accent-amber: #e28d46;
+            --accent-gold: #f0c987;
+            --accent-cyan: #58b4c4;
+            --accent-teal: #246f85;
+            --border-gold: rgba(240, 201, 135, 0.3);
+            --border-teal: rgba(88, 180, 196, 0.34);
         }
 
         html, body, .stApp {
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-            background-color: var(--bg-obsidian);
-            color: var(--text-primary);
+            font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+            background-color: var(--bg-abyss);
+            color: var(--text-cream);
         }
 
         .stApp {
             background:
-                radial-gradient(circle at 14% 4%, rgba(139, 92, 246, 0.22), transparent 38%),
-                radial-gradient(circle at 86% 6%, rgba(34, 211, 238, 0.16), transparent 36%),
-                radial-gradient(circle at 52% 92%, rgba(236, 72, 153, 0.12), transparent 42%),
-                linear-gradient(180deg, #050814 0%, #070d1f 50%, #050814 100%);
+                radial-gradient(ellipse 72% 45% at 14% 4%, rgba(217, 72, 59, 0.25), transparent 60%),
+                radial-gradient(ellipse 68% 48% at 78% 6%, rgba(88, 180, 196, 0.34), transparent 62%),
+                radial-gradient(ellipse 64% 40% at 18% 96%, rgba(36, 111, 133, 0.44), transparent 62%),
+                radial-gradient(ellipse 74% 42% at 88% 95%, rgba(217, 72, 59, 0.22), transparent 64%),
+                linear-gradient(180deg, #16384c 0%, #102a3b 48%, #0b1d29 100%) !important;
         }
 
+        .stApp::before {
+            content: "";
+            position: fixed;
+            inset: 0;
+            pointer-events: none;
+            z-index: 0;
+            opacity: 0.48;
+            background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1440 900' preserveAspectRatio='none'%3E%3Cdefs%3E%3ClinearGradient id='mistTop' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%2374bfd0' stop-opacity='0.34'/%3E%3Cstop offset='55%25' stop-color='%232e768d' stop-opacity='0.28'/%3E%3Cstop offset='100%25' stop-color='%23d9483b' stop-opacity='0.22'/%3E%3C/linearGradient%3E%3ClinearGradient id='waveBot' x1='0%25' y1='0%25' x2='100%25' y2='0%25'%3E%3Cstop offset='0%25' stop-color='%231d5b70' stop-opacity='0.52'/%3E%3Cstop offset='50%25' stop-color='%23489cb0' stop-opacity='0.34'/%3E%3Cstop offset='100%25' stop-color='%23d9483b' stop-opacity='0.28'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath d='M-50,150 C210,35 470,220 760,95 C1030,-20 1240,170 1490,70 L1490,0 L-50,0 Z' fill='url(%23mistTop)'/%3E%3Cpath d='M-50,190 C250,90 520,255 820,130 C1080,25 1270,195 1490,115' fill='none' stroke='%23fcf8f2' stroke-opacity='0.18' stroke-width='2'/%3E%3Ccircle cx='175' cy='155' r='92' fill='%23d9483b' fill-opacity='0.14'/%3E%3Cpath d='M-50,790 C210,695 450,845 740,745 C1020,645 1230,805 1490,715 L1490,900 L-50,900 Z' fill='url(%23waveBot)'/%3E%3Cpath d='M-50,760 C230,670 490,820 790,720 C1050,630 1260,780 1490,695' fill='none' stroke='%23fcf8f2' stroke-opacity='0.22' stroke-width='2.2'/%3E%3C/svg%3E");
+            background-size: cover;
+        }
 
-        /* Sembunyikan toolbar/dekorasi tanpa membuat kotak hitam di atas atau menyembunyikan tombol sidebar */
         header[data-testid="stHeader"] {
             background: transparent !important;
             background-color: transparent !important;
@@ -138,14 +687,170 @@ st.markdown(
 
         .block-container {
             zoom: 0.80;
-            padding-top: 0.9rem !important;
-            padding-bottom: 1.4rem !important;
+            padding-top: 0.95rem !important;
+            padding-bottom: 1.5rem !important;
             max-width: 100% !important;
+            position: relative;
+            z-index: 1;
         }
         [data-testid="stSidebar"] > div:first-child {
             zoom: 0.85;
         }
-        /* Match expander header style to sidebar navigation buttons */
+
+        [data-testid="stSidebar"],
+        [data-testid="stSidebar"][aria-expanded="false"] {
+            display: flex !important;
+            visibility: visible !important;
+            opacity: 1 !important;
+            transform: none !important;
+            min-width: 280px !important;
+            width: 280px !important;
+        }
+        [data-testid="stSidebarCollapsedControl"],
+        [data-testid="collapsedControl"] {
+            display: none !important;
+        }
+        [data-testid="stSidebar"] {
+            background: linear-gradient(180deg, rgba(16, 44, 60, 0.95) 0%, rgba(11, 29, 41, 0.98) 100%) !important;
+            border-right: 1px solid rgba(240, 201, 135, 0.25) !important;
+            box-shadow: 10px 0 36px rgba(0, 0, 0, 0.45);
+        }
+
+        [data-testid="stSidebar"] > div:first-child {
+            padding-top: 1.3rem;
+        }
+
+        .sb-brand-card {
+            background: linear-gradient(145deg, rgba(28, 69, 92, 0.88) 0%, rgba(14, 37, 51, 0.95) 100%);
+            border: 1px solid rgba(240, 201, 135, 0.36);
+            border-radius: 16px;
+            padding: 15px 15px;
+            margin-bottom: 14px;
+            box-shadow: 0 10px 26px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(252, 248, 242, 0.16);
+        }
+
+        .sb-brand-top {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+
+        .sb-logo {
+            width: 42px;
+            height: 42px;
+            border-radius: 12px;
+            background: linear-gradient(135deg, #fcf8f2 0%, #d9483b 62%, #246f85 100%);
+            border: 1px solid rgba(252, 248, 242, 0.65);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 1.25rem;
+            color: #fcf8f2;
+            flex-shrink: 0;
+            box-shadow: 0 6px 18px rgba(217, 72, 59, 0.38);
+        }
+
+        .sb-brand-name {
+            font-family: 'Playfair Display', Georgia, serif;
+            font-size: 1.24rem;
+            font-weight: 700;
+            letter-spacing: -0.01em;
+            color: #fcf8f2;
+            line-height: 1.15;
+        }
+
+        .sb-brand-sub {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.62rem;
+            color: #f0c987;
+            letter-spacing: 0.05em;
+            margin-top: 3px;
+            line-height: 1.3;
+        }
+
+        .sb-section-label {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.64rem;
+            font-weight: 600;
+            letter-spacing: 0.12em;
+            text-transform: uppercase;
+            color: #f0c987;
+            margin: 14px 0 8px 2px;
+        }
+
+        .sb-status-box {
+            background: rgba(15, 39, 54, 0.84);
+            border: 1px solid rgba(240, 201, 135, 0.24);
+            border-radius: 14px;
+            padding: 13px 14px;
+            margin-top: 12px;
+            box-shadow: inset 0 1px 0 rgba(252, 248, 242, 0.08);
+        }
+
+        .sb-box-header {
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.64rem;
+            font-weight: 600;
+            letter-spacing: 0.1em;
+            text-transform: uppercase;
+            color: #f0c987;
+            margin-bottom: 9px;
+            padding-bottom: 6px;
+            border-bottom: 1px solid rgba(240, 201, 135, 0.18);
+        }
+
+        .sb-status-row {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            font-size: 0.75rem;
+            color: #dce7ef;
+            margin-bottom: 7px;
+        }
+
+        .sb-status-row:last-child {
+            margin-bottom: 0;
+        }
+
+        .sb-pill-live {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 2px 9px;
+            border-radius: 999px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.65rem;
+            font-weight: 600;
+            background: rgba(88, 180, 196, 0.2);
+            border: 1px solid rgba(88, 180, 196, 0.5);
+            color: #8ee5f2;
+        }
+
+        .sb-pill-mode {
+            display: inline-flex;
+            align-items: center;
+            padding: 2px 8px;
+            border-radius: 6px;
+            font-family: 'JetBrains Mono', monospace;
+            font-size: 0.67rem;
+            font-weight: 600;
+            background: rgba(240, 201, 135, 0.18);
+            border: 1px solid rgba(240, 201, 135, 0.42);
+            color: #fcf8f2;
+        }
+
+        .sb-pill-resolved {
+            background: rgba(88, 180, 196, 0.22);
+            border: 1px solid rgba(88, 180, 196, 0.5);
+            color: #8ee5f2;
+        }
+
+        .sb-pill-progress {
+            background: rgba(217, 72, 59, 0.24);
+            border: 1px solid rgba(217, 72, 59, 0.55);
+            color: #ff9c92;
+        }
+
         [data-testid="stSidebar"] [data-testid="stExpander"],
         [data-testid="stSidebar"] [data-testid="stExpander"] > details {
             background: transparent !important;
@@ -164,15 +869,15 @@ st.markdown(
             min-height: 41px !important;
             height: 41px !important;
             padding: 0 0.92rem !important;
-            border-radius: 11px !important;
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif !important;
+            border-radius: 12px !important;
+            font-family: 'Plus Jakarta Sans', sans-serif !important;
             font-weight: 600 !important;
-            font-size: 0.77rem !important;
+            font-size: 0.78rem !important;
             line-height: 1.2 !important;
-            background: rgba(15, 23, 42, 0.78) !important;
-            border: 1px solid rgba(148, 163, 184, 0.18) !important;
-            color: #cbd5e1 !important;
-            margin-bottom: 5px !important;
+            background: rgba(18, 46, 63, 0.85) !important;
+            border: 1px solid rgba(240, 201, 135, 0.24) !important;
+            color: #dce7ef !important;
+            margin-bottom: 6px !important;
             box-sizing: border-box !important;
             box-shadow: none !important;
             outline: none !important;
@@ -183,177 +888,20 @@ st.markdown(
             left: 12px !important;
         }
         [data-testid="stSidebar"] [data-testid="stExpander"] summary:hover {
-            background: linear-gradient(90deg, rgba(124, 58, 237, 0.28) 0%, rgba(6, 182, 212, 0.18) 100%) !important;
-            border-color: rgba(139, 92, 246, 0.55) !important;
-            color: #ffffff !important;
+            background: rgba(36, 111, 133, 0.36) !important;
+            border-color: rgba(240, 201, 135, 0.55) !important;
+            color: #fcf8f2 !important;
             transform: translateX(2px);
         }
         [data-testid="stSidebar"] [data-testid="stExpander"] summary p {
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif !important;
+            font-family: 'Plus Jakarta Sans', sans-serif !important;
             font-weight: 600 !important;
-            font-size: 0.77rem !important;
+            font-size: 0.78rem !important;
             text-align: center !important;
             width: 100% !important;
             margin: 0 !important;
         }
 
-
-        /* Sidebar Cyber-Glass Navigation: selalu terbuka */
-        [data-testid="stSidebar"],
-        [data-testid="stSidebar"][aria-expanded="false"] {
-            display: flex !important;
-            visibility: visible !important;
-            opacity: 1 !important;
-            transform: none !important;
-            min-width: 280px !important;
-            width: 280px !important;
-        }
-        [data-testid="stSidebarCollapsedControl"],
-        [data-testid="collapsedControl"] {
-            display: none !important;
-        }
-        [data-testid="stSidebar"] {
-            background: linear-gradient(180deg, rgba(10, 15, 34, 0.97) 0%, rgba(6, 10, 24, 0.99) 100%) !important;
-            border-right: 1px solid rgba(139, 92, 246, 0.28) !important;
-            box-shadow: 8px 0 36px rgba(0, 0, 0, 0.55);
-        }
-
-        [data-testid="stSidebar"] > div:first-child {
-            padding-top: 1.3rem;
-        }
-
-        .sb-brand-card {
-            background: linear-gradient(135deg, rgba(139, 92, 246, 0.24) 0%, rgba(34, 211, 238, 0.14) 100%);
-            border: 1px solid rgba(139, 92, 246, 0.45);
-            border-radius: 16px;
-            padding: 15px 15px;
-            margin-bottom: 14px;
-            box-shadow: 0 10px 28px rgba(99, 102, 241, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-        }
-
-        .sb-brand-top {
-            display: flex;
-            align-items: center;
-            gap: 11px;
-        }
-
-        .sb-logo {
-            width: 40px;
-            height: 40px;
-            border-radius: 12px;
-            background: linear-gradient(135deg, #7c3aed 0%, #3b82f6 52%, #06b6d4 100%);
-            border: 1px solid rgba(255, 255, 255, 0.25);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-size: 1.2rem;
-            color: #ffffff;
-            flex-shrink: 0;
-            box-shadow: 0 0 22px rgba(124, 58, 237, 0.55);
-        }
-
-        .sb-brand-name {
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-            font-size: 1.12rem;
-            font-weight: 600;
-            letter-spacing: -0.02em;
-            color: #ffffff;
-            line-height: 1.15;
-        }
-
-        .sb-brand-sub {
-            font-family: 'JetBrains Mono', monospace;
-            font-size: 0.62rem;
-            color: #67e8f9;
-            letter-spacing: 0.04em;
-            margin-top: 3px;
-            line-height: 1.3;
-        }
-
-        .sb-section-label {
-            font-family: 'JetBrains Mono', monospace;
-            font-size: 0.65rem;
-            font-weight: 600;
-            letter-spacing: 0.12em;
-            text-transform: uppercase;
-            color: #818cf8;
-            margin: 14px 0 8px 2px;
-        }
-
-        .sb-status-box {
-            background: rgba(13, 20, 42, 0.88);
-            border: 1px solid rgba(34, 211, 238, 0.24);
-            border-radius: 14px;
-            padding: 13px 14px;
-            margin-top: 12px;
-            box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
-        }
-
-        .sb-box-header {
-            font-family: 'JetBrains Mono', monospace;
-            font-size: 0.64rem;
-            font-weight: 600;
-            letter-spacing: 0.1em;
-            text-transform: uppercase;
-            color: #a5b4fc;
-            margin-bottom: 9px;
-            padding-bottom: 6px;
-            border-bottom: 1px solid rgba(148, 163, 184, 0.14);
-        }
-
-        .sb-status-row {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            font-size: 0.75rem;
-            color: #cbd5e1;
-            margin-bottom: 7px;
-        }
-
-        .sb-status-row:last-child {
-            margin-bottom: 0;
-        }
-
-        .sb-pill-live {
-            display: inline-flex;
-            align-items: center;
-            gap: 5px;
-            padding: 2px 9px;
-            border-radius: 999px;
-            font-family: 'JetBrains Mono', monospace;
-            font-size: 0.65rem;
-            font-weight: 600;
-            background: rgba(16, 185, 129, 0.16);
-            border: 1px solid rgba(16, 185, 129, 0.42);
-            color: #34d399;
-        }
-
-        .sb-pill-mode {
-            display: inline-flex;
-            align-items: center;
-            padding: 2px 8px;
-            border-radius: 6px;
-            font-family: 'JetBrains Mono', monospace;
-            font-size: 0.67rem;
-            font-weight: 600;
-            background: rgba(139, 92, 246, 0.22);
-            border: 1px solid rgba(139, 92, 246, 0.45);
-            color: #ddd6fe;
-        }
-
-        .sb-pill-resolved {
-            background: rgba(16, 185, 129, 0.18);
-            border: 1px solid rgba(16, 185, 129, 0.42);
-            color: #34d399;
-        }
-
-        .sb-pill-progress {
-            background: rgba(251, 191, 36, 0.16);
-            border: 1px solid rgba(251, 191, 36, 0.4);
-            color: #fbbf24;
-        }
-
-        /* Sidebar Navigation & Quick Action Buttons */
         [data-testid="stSidebar"] div.stButton > button {
             width: 100%;
             min-height: 41px !important;
@@ -363,33 +911,32 @@ st.markdown(
             padding: 0 0.92rem !important;
             line-height: 1.2 !important;
             box-sizing: border-box !important;
-            border-radius: 11px !important;
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif !important;
+            border-radius: 12px !important;
+            font-family: 'Plus Jakarta Sans', sans-serif !important;
             font-weight: 600 !important;
-            font-size: 0.77rem !important;
-            background: rgba(15, 23, 42, 0.78) !important;
-            border: 1px solid rgba(148, 163, 184, 0.18) !important;
-            color: #cbd5e1 !important;
-            margin-bottom: 5px !important;
+            font-size: 0.78rem !important;
+            background: rgba(18, 46, 63, 0.85) !important;
+            border: 1px solid rgba(240, 201, 135, 0.22) !important;
+            color: #dce7ef !important;
+            margin-bottom: 6px !important;
             transition: all 0.2s ease !important;
         }
 
         [data-testid="stSidebar"] div.stButton > button:hover {
-            background: linear-gradient(90deg, rgba(124, 58, 237, 0.28) 0%, rgba(6, 182, 212, 0.18) 100%) !important;
-            border-color: rgba(139, 92, 246, 0.55) !important;
-            color: #ffffff !important;
+            background: rgba(36, 111, 133, 0.38) !important;
+            border-color: rgba(240, 201, 135, 0.55) !important;
+            color: #fcf8f2 !important;
             transform: translateX(2px);
         }
 
         [data-testid="stSidebar"] div.stButton > button[kind="primary"] {
-            background: linear-gradient(90deg, #7c3aed 0%, #4f46e5 55%, #06b6d4 100%) !important;
-            border: 1px solid rgba(196, 181, 253, 0.55) !important;
-            color: #ffffff !important;
+            background: linear-gradient(95deg, #fcf8f2 0%, #f0e3cf 100%) !important;
+            border: 1px solid #fcf8f2 !important;
+            color: #0e2533 !important;
             font-weight: 700 !important;
-            box-shadow: 0 8px 24px rgba(124, 58, 237, 0.42) !important;
+            box-shadow: 0 8px 22px rgba(0, 0, 0, 0.32) !important;
         }
 
-        /* Top Command Header */
         .cmd-topbar {
             position: relative;
             display: flex;
@@ -397,314 +944,343 @@ st.markdown(
             justify-content: space-between;
             flex-wrap: wrap;
             gap: 16px;
-            background: linear-gradient(135deg, rgba(16, 23, 48, 0.92) 0%, rgba(10, 15, 32, 0.96) 60%, rgba(28, 18, 56, 0.92) 100%);
-            border: 1px solid rgba(139, 92, 246, 0.3);
-            border-radius: 18px;
-            padding: 13px 18px;
+            background: linear-gradient(120deg, rgba(22, 54, 73, 0.88) 0%, rgba(33, 76, 98, 0.82) 55%, rgba(68, 36, 42, 0.84) 100%) !important;
+            backdrop-filter: blur(12px);
+            border: 1px solid rgba(252, 248, 242, 0.28) !important;
+            border-radius: 22px;
+            padding: 20px 26px;
             margin-bottom: 20px;
             box-shadow:
-                0 20px 45px rgba(0, 0, 0, 0.5),
-                0 0 32px rgba(99, 102, 241, 0.14),
-                inset 0 1px 0 rgba(255, 255, 255, 0.08);
+                0 18px 42px rgba(0, 0, 0, 0.38),
+                inset 0 1px 0 rgba(252, 248, 242, 0.22) !important;
+            overflow: hidden;
+        }
+
+        .cmd-topbar::after {
+            content: "";
+            position: absolute;
+            right: -24px;
+            top: -18px;
+            width: 360px;
+            height: 160px;
+            pointer-events: none;
+            opacity: 0.42;
+            background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 360 160'%3E%3Cpath d='M15,150 C95,48 185,125 275,38 C305,10 335,25 360,12 L360,160 Z' fill='%23d9483b' fill-opacity='0.65'/%3E%3Cpath d='M45,160 C135,72 215,138 320,52' fill='none' stroke='%23fcf8f2' stroke-width='2.4'/%3E%3Ccircle cx='285' cy='46' r='26' fill='%23fcf8f2' fill-opacity='0.14'/%3E%3C/svg%3E");
+            background-size: cover;
         }
 
         .cmd-brand {
             display: flex;
             align-items: center;
-            gap: 15px;
+            gap: 16px;
+            position: relative;
+            z-index: 1;
         }
 
         .cmd-crest {
-            width: 48px;
-            height: 48px;
-            border-radius: 14px;
-            background: linear-gradient(135deg, #7c3aed 0%, #2563eb 52%, #06b6d4 100%);
-            border: 1px solid rgba(255, 255, 255, 0.25);
+            width: 54px;
+            height: 54px;
+            border-radius: 16px;
+            background: linear-gradient(135deg, #fcf8f2 0%, #d9483b 65%, #246f85 100%);
+            border: 1px solid rgba(252, 248, 242, 0.75);
             display: flex;
             align-items: center;
             justify-content: center;
-            font-size: 1.35rem;
-            box-shadow: 0 0 26px rgba(124, 58, 237, 0.45);
-        }
-
-        .cmd-eyebrow {
-            font-family: 'JetBrains Mono', monospace;
-            font-size: 0.68rem;
-            font-weight: 600;
-            letter-spacing: 0.12em;
-            text-transform: uppercase;
-            background: linear-gradient(90deg, #a78bfa, #38bdf8);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-            margin-bottom: 2px;
+            font-size: 1.48rem;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
         }
 
         .cmd-title {
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-            font-size: 1.05rem;
-            font-weight: 600;
-            letter-spacing: -0.025em;
-            color: #ffffff;
+            font-family: 'Playfair Display', Georgia, serif !important;
+            font-size: 1.62rem !important;
+            font-weight: 700 !important;
+            letter-spacing: -0.015em;
+            color: #fcf8f2 !important;
             margin: 0;
-            line-height: 1.18;
+            line-height: 1.15;
         }
 
         .cmd-subtitle {
-            font-size: 0.82rem;
-            color: #94a3b8;
-            margin: 3px 0 0 0;
+            font-family: 'Plus Jakarta Sans', sans-serif;
+            font-size: 0.85rem;
+            font-weight: 500;
+            letter-spacing: 0.03em;
+            color: #f0e3cf;
+            margin: 4px 0 0 0;
         }
 
         .cmd-telemetry {
             display: flex;
             align-items: center;
-            gap: 8px;
+            gap: 9px;
             flex-wrap: wrap;
+            position: relative;
+            z-index: 1;
         }
 
         .cmd-chip {
             display: inline-flex;
             align-items: center;
             gap: 6px;
-            padding: 6px 12px;
-            border-radius: 10px;
+            padding: 7px 13px;
+            border-radius: 999px;
             font-family: 'JetBrains Mono', monospace;
             font-size: 0.72rem;
             font-weight: 600;
-            background: rgba(13, 20, 42, 0.88);
-            border: 1px solid rgba(148, 163, 184, 0.18);
-            color: #cbd5e1;
+            background: rgba(14, 37, 51, 0.76);
+            border: 1px solid rgba(252, 248, 242, 0.26);
+            color: #fcf8f2;
         }
 
         .cmd-chip-active {
-            background: rgba(16, 185, 129, 0.12);
-            border-color: rgba(16, 185, 129, 0.38);
-            color: #34d399;
+            background: rgba(88, 180, 196, 0.24);
+            border-color: rgba(142, 229, 242, 0.55);
+            color: #a8f0fa;
         }
 
         .cmd-chip-tier {
-            background: linear-gradient(90deg, rgba(124, 58, 237, 0.24), rgba(6, 182, 212, 0.18));
-            border-color: rgba(139, 92, 246, 0.45);
-            color: #ddd6fe;
+            background: #fcf8f2;
+            border-color: #fcf8f2;
+            color: #0e2533;
+            font-weight: 700;
         }
 
-        /* Section Banner */
         .pane-banner {
             display: flex;
             align-items: center;
             justify-content: space-between;
-            background: linear-gradient(90deg, rgba(22, 29, 58, 0.94) 0%, rgba(12, 18, 38, 0.9) 100%);
-            border: 1px solid rgba(139, 92, 246, 0.28);
-            border-left: 4px solid #8b5cf6;
-            border-radius: 14px;
-            padding: 10px 14px;
-            margin-bottom: 14px;
-            box-shadow: 0 10px 26px rgba(0, 0, 0, 0.32);
+            background: linear-gradient(95deg, rgba(22, 54, 73, 0.88) 0%, rgba(15, 39, 54, 0.86) 100%) !important;
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(252, 248, 242, 0.22) !important;
+            border-left: 4px solid #f0c987 !important;
+            border-radius: 15px;
+            padding: 9px 15px;
+            margin-bottom: 10px;
+            box-shadow: 0 8px 22px rgba(0, 0, 0, 0.26), inset 0 1px 0 rgba(252, 248, 242, 0.12);
         }
 
         .pane-banner-right {
-            border-color: rgba(34, 211, 238, 0.28);
-            border-left: 4px solid #22d3ee;
+            border-left: 4px solid #58b4c4 !important;
         }
 
         .pane-banner-purple {
-            border-color: rgba(236, 72, 153, 0.3);
-            border-left: 4px solid #ec4899;
+            border-left: 4px solid #d9483b !important;
         }
 
         .pane-heading {
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-            font-size: 0.84rem;
-            font-weight: 600;
-            letter-spacing: -0.015em;
-            color: #f8fafc;
+            font-family: 'Playfair Display', Georgia, serif !important;
+            font-size: 0.98rem !important;
+            font-weight: 700 !important;
+            letter-spacing: -0.01em;
+            color: #fcf8f2 !important;
             margin: 0;
         }
 
         .pane-tag {
             font-family: 'JetBrains Mono', monospace;
-            font-size: 0.68rem;
+            font-size: 0.65rem;
             font-weight: 600;
             letter-spacing: 0.08em;
             text-transform: uppercase;
-            color: #c4b5fd;
-            background: linear-gradient(90deg, rgba(124, 58, 237, 0.24), rgba(79, 70, 229, 0.18));
-            border: 1px solid rgba(139, 92, 246, 0.4);
-            padding: 4px 11px;
-            border-radius: 8px;
+            color: #f0c987;
+            background: rgba(240, 201, 135, 0.14);
+            border: 1px solid rgba(240, 201, 135, 0.36);
+            padding: 3px 10px;
+            border-radius: 999px;
             white-space: nowrap;
         }
 
         .pane-tag-cyan {
-            color: #67e8f9;
-            background: linear-gradient(90deg, rgba(6, 182, 212, 0.2), rgba(59, 130, 246, 0.16));
-            border-color: rgba(34, 211, 238, 0.38);
+            color: #9cebf7;
+            background: rgba(88, 180, 196, 0.18);
+            border-color: rgba(88, 180, 196, 0.42);
         }
 
         .pane-tag-purple {
-            color: #f9a8d4;
-            background: linear-gradient(90deg, rgba(236, 72, 153, 0.22), rgba(139, 92, 246, 0.18));
-            border-color: rgba(236, 72, 153, 0.4);
+            color: #ff9c92;
+            background: rgba(217, 72, 59, 0.22);
+            border-color: rgba(217, 72, 59, 0.48);
         }
 
-        /* Modern Gradient Parameter Cards & Interactive Radio/Checkbox Pills */
+        /* Ukuran header grup parameter dikecilkan dan dibuat ringkas */
         .param-group-card {
-            background: linear-gradient(145deg, rgba(16, 24, 48, 0.88) 0%, rgba(10, 15, 32, 0.94) 100%);
-            border: 1px solid rgba(139, 92, 246, 0.22);
-            border-radius: 14px;
-            padding: 12px 15px 10px 15px;
-            margin-bottom: 12px;
-            box-shadow: 0 8px 22px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.04);
+            background: linear-gradient(150deg, rgba(21, 51, 69, 0.84) 0%, rgba(13, 34, 47, 0.9) 100%) !important;
+            backdrop-filter: blur(8px);
+            border: 1px solid rgba(252, 248, 242, 0.18) !important;
+            border-radius: 11px;
+            padding: 6px 12px;
+            margin-top: 8px;
+            margin-bottom: 5px;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.18), inset 0 1px 0 rgba(252, 248, 242, 0.08) !important;
         }
 
         .field-label {
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-            font-size: 0.76rem;
-            font-weight: 600;
-            letter-spacing: 0.05em;
+            font-family: 'Plus Jakarta Sans', sans-serif;
+            font-size: 0.68rem;
+            font-weight: 700;
+            letter-spacing: 0.06em;
             text-transform: uppercase;
-            color: #a5b4fc;
-            margin-top: 2px;
-            margin-bottom: 8px;
+            color: #f0c987;
+            margin: 0;
+            line-height: 1.25;
             display: flex;
             align-items: center;
-            gap: 6px;
+            gap: 5px;
         }
 
-        /* Gradient Pill Styling for Streamlit Radio Options */
         div[role="radiogroup"] {
             display: flex !important;
             flex-wrap: wrap !important;
-            gap: 8px !important;
+            gap: 6px !important;
+            margin-bottom: 4px !important;
         }
 
         div[role="radiogroup"] > label {
-            background: linear-gradient(135deg, rgba(18, 27, 54, 0.95) 0%, rgba(12, 18, 38, 0.95) 100%) !important;
-            border: 1px solid rgba(148, 163, 184, 0.22) !important;
-            border-radius: 11px !important;
-            padding: 5px 11px !important;
+            background: rgba(13, 35, 49, 0.86) !important;
+            border: 1px solid rgba(252, 248, 242, 0.18) !important;
+            border-radius: 9px !important;
+            padding: 3px 10px !important;
             margin-right: 0 !important;
             cursor: pointer !important;
             transition: all 0.18s ease !important;
-            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
+            box-shadow: 0 3px 8px rgba(0, 0, 0, 0.16);
         }
 
         div[role="radiogroup"] > label:hover {
-            border-color: rgba(34, 211, 238, 0.55) !important;
-            background: linear-gradient(135deg, rgba(124, 58, 237, 0.24) 0%, rgba(6, 182, 212, 0.18) 100%) !important;
+            border-color: rgba(88, 180, 196, 0.65) !important;
+            background: rgba(36, 111, 133, 0.34) !important;
             transform: translateY(-1px);
         }
 
         div[role="radiogroup"] > label:has(input:checked) {
-            background: linear-gradient(135deg, rgba(124, 58, 237, 0.36) 0%, rgba(37, 99, 235, 0.32) 55%, rgba(6, 182, 212, 0.28) 100%) !important;
-            border: 1px solid rgba(34, 211, 238, 0.72) !important;
-            box-shadow: 0 0 18px rgba(99, 102, 241, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.14) !important;
+            background: linear-gradient(135deg, #246f85 0%, #195163 58%, #d9483b 135%) !important;
+            border: 1px solid #fcf8f2 !important;
+            box-shadow: 0 4px 12px rgba(36, 111, 133, 0.38) !important;
         }
 
         div[role="radiogroup"] > label p {
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif !important;
+            font-family: 'Plus Jakarta Sans', sans-serif !important;
             font-weight: 600 !important;
-            font-size: 0.76rem !important;
-            color: #f1f5f9 !important;
+            font-size: 0.74rem !important;
+            color: #fcf8f2 !important;
         }
 
-        /* Gradient Pill Styling for Checkboxes */
         [data-testid="stCheckbox"] > label {
-            background: linear-gradient(135deg, rgba(18, 27, 54, 0.92) 0%, rgba(12, 18, 38, 0.92) 100%) !important;
-            border: 1px solid rgba(148, 163, 184, 0.2) !important;
-            border-radius: 11px !important;
-            padding: 5px 10px !important;
+            background: rgba(13, 35, 49, 0.86) !important;
+            border: 1px solid rgba(252, 248, 242, 0.18) !important;
+            border-radius: 9px !important;
+            padding: 3px 9px !important;
             transition: all 0.18s ease !important;
         }
 
         [data-testid="stCheckbox"] > label:hover {
-            border-color: rgba(139, 92, 246, 0.55) !important;
-            background: linear-gradient(135deg, rgba(124, 58, 237, 0.22) 0%, rgba(6, 182, 212, 0.14) 100%) !important;
+            border-color: rgba(240, 201, 135, 0.55) !important;
+            background: rgba(36, 111, 133, 0.28) !important;
         }
 
         [data-testid="stCheckbox"] > label:has(input:checked) {
-            background: linear-gradient(135deg, rgba(124, 58, 237, 0.32) 0%, rgba(6, 182, 212, 0.24) 100%) !important;
-            border-color: rgba(167, 139, 250, 0.68) !important;
-            box-shadow: 0 0 15px rgba(124, 58, 237, 0.28) !important;
+            background: linear-gradient(135deg, #246f85 0%, #195163 62%, #d9483b 135%) !important;
+            border-color: #fcf8f2 !important;
+            box-shadow: 0 4px 12px rgba(36, 111, 133, 0.32) !important;
         }
 
         .routing-card {
-            background: linear-gradient(135deg, rgba(22, 28, 60, 0.95) 0%, rgba(11, 18, 40, 0.96) 100%);
-            border: 1px solid rgba(34, 211, 238, 0.32);
-            border-radius: 13px;
-            padding: 12px 15px;
-            margin-top: 4px;
-            margin-bottom: 10px;
-            font-size: 0.82rem;
-            line-height: 1.7;
-            color: #e2e8f0;
-            box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+            background: linear-gradient(135deg, rgba(22, 55, 74, 0.88) 0%, rgba(14, 36, 49, 0.92) 100%);
+            backdrop-filter: blur(8px);
+            border: 1px solid rgba(88, 180, 196, 0.36);
+            border-radius: 12px;
+            padding: 8px 12px;
+            margin-top: 2px;
+            margin-bottom: 6px;
+            font-size: 0.76rem;
+            line-height: 1.5;
+            color: #fcf8f2;
+            box-shadow: 0 6px 16px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(252, 248, 242, 0.1);
         }
 
         .routing-card code {
             font-family: 'JetBrains Mono', monospace;
-            font-size: 0.77rem;
-            color: #67e8f9;
-            background: linear-gradient(90deg, rgba(6, 182, 212, 0.16), rgba(124, 58, 237, 0.16));
-            border: 1px solid rgba(34, 211, 238, 0.32);
-            padding: 2px 8px;
-            border-radius: 6px;
+            font-size: 0.72rem;
+            color: #fcf8f2;
+            background: rgba(36, 111, 133, 0.38);
+            border: 1px solid rgba(240, 201, 135, 0.35);
+            padding: 1px 6px;
+            border-radius: 5px;
         }
 
-        /* Dashboard KPI & Pie Chart Cards */
         .kpi-card {
-            background: linear-gradient(145deg, rgba(19, 27, 56, 0.95) 0%, rgba(10, 15, 32, 0.97) 100%);
-            border: 1px solid rgba(139, 92, 246, 0.26);
-            border-radius: 16px;
-            padding: 13px 16px;
-            box-shadow: 0 14px 30px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+            position: relative;
+            overflow: hidden;
+            background: linear-gradient(160deg, rgba(24, 58, 78, 0.88) 0%, rgba(13, 34, 47, 0.94) 100%);
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(252, 248, 242, 0.24);
+            border-radius: 18px;
+            padding: 16px 18px 22px 18px;
+            box-shadow: 0 14px 30px rgba(0, 0, 0, 0.32), inset 0 1px 0 rgba(252, 248, 242, 0.16);
+        }
+
+        .kpi-card::after {
+            content: "";
+            position: absolute;
+            left: 0;
+            right: 0;
+            bottom: 0;
+            height: 38px;
+            pointer-events: none;
+            background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 320 44' preserveAspectRatio='none'%3E%3Cpath d='M0,26 C85,6 165,38 320,14 L320,44 L0,44 Z' fill='%23246f85' fill-opacity='0.52'/%3E%3Cpath d='M0,33 C110,18 210,42 320,24 L320,44 L0,44 Z' fill='%2358b4c4' fill-opacity='0.32'/%3E%3C/svg%3E");
+            background-size: 100% 100%;
         }
 
         .kpi-card-glow {
-            background: linear-gradient(145deg, rgba(88, 28, 135, 0.52) 0%, rgba(30, 27, 75, 0.94) 55%, rgba(10, 15, 32, 0.98) 100%);
-            border: 1px solid rgba(236, 72, 153, 0.45);
-            box-shadow: 0 14px 32px rgba(124, 58, 237, 0.25);
+            background: linear-gradient(155deg, rgba(68, 37, 43, 0.86) 0%, rgba(21, 51, 69, 0.92) 62%, rgba(13, 34, 47, 0.95) 100%) !important;
+            border: 1px solid rgba(217, 72, 59, 0.52) !important;
+        }
+
+        .kpi-card-glow::after {
+            background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 320 44' preserveAspectRatio='none'%3E%3Cpath d='M0,26 C85,6 165,38 320,14 L320,44 L0,44 Z' fill='%23d9483b' fill-opacity='0.55'/%3E%3Cpath d='M0,33 C110,18 210,42 320,24 L320,44 L0,44 Z' fill='%23f0c987' fill-opacity='0.32'/%3E%3C/svg%3E") !important;
         }
 
         .kpi-label {
-            font-family: 'JetBrains Mono', monospace;
-            font-size: 0.68rem;
+            font-family: 'Plus Jakarta Sans', sans-serif;
+            font-size: 0.75rem;
             font-weight: 600;
-            letter-spacing: 0.09em;
-            text-transform: uppercase;
-            color: #a5b4fc;
+            letter-spacing: 0.03em;
+            color: #dce7ef;
             margin-bottom: 6px;
         }
 
         .kpi-value {
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-            font-size: 1.38rem;
-            font-weight: 600;
-            color: #ffffff;
+            font-family: 'Playfair Display', Georgia, serif;
+            font-size: 1.76rem;
+            font-weight: 700;
+            color: #fcf8f2;
             line-height: 1.15;
         }
 
         .kpi-sub {
-            font-size: 0.76rem;
-            color: #cbd5e1;
+            font-size: 0.74rem;
+            color: #9cebf7;
             margin-top: 6px;
             font-family: 'JetBrains Mono', monospace;
+            position: relative;
+            z-index: 1;
         }
 
         .stat-panel {
-            background: linear-gradient(160deg, rgba(17, 24, 50, 0.95) 0%, rgba(9, 14, 30, 0.98) 100%);
-            border: 1px solid rgba(139, 92, 246, 0.25);
-            border-radius: 16px;
-            padding: 13px 16px;
+            background: linear-gradient(160deg, rgba(22, 54, 73, 0.88) 0%, rgba(13, 34, 47, 0.94) 100%);
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(252, 248, 242, 0.22);
+            border-radius: 18px;
+            padding: 16px 18px;
             margin-bottom: 16px;
-            box-shadow: 0 14px 32px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+            box-shadow: 0 14px 32px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(252, 248, 242, 0.14);
         }
 
         .stat-panel-title {
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-            font-size: 0.95rem;
-            font-weight: 600;
-            color: #f8fafc;
+            font-family: 'Playfair Display', Georgia, serif;
+            font-size: 1.05rem;
+            font-weight: 700;
+            color: #fcf8f2;
             margin-bottom: 14px;
             display: flex;
             justify-content: space-between;
@@ -713,11 +1289,11 @@ st.markdown(
 
         .stat-panel-badge {
             font-family: 'JetBrains Mono', monospace;
-            font-size: 0.68rem;
-            color: #67e8f9;
-            background: rgba(34, 211, 238, 0.12);
-            border: 1px solid rgba(34, 211, 238, 0.28);
-            padding: 3px 9px;
+            font-size: 0.67rem;
+            color: #f0c987;
+            background: rgba(240, 201, 135, 0.14);
+            border: 1px solid rgba(240, 201, 135, 0.34);
+            padding: 3px 10px;
             border-radius: 999px;
         }
 
@@ -748,10 +1324,10 @@ st.markdown(
             align-items: center;
             justify-content: space-between;
             gap: 10px;
-            background: rgba(11, 17, 36, 0.9);
-            border: 1px solid rgba(148, 163, 184, 0.16);
-            border-radius: 11px;
-            padding: 9px 12px;
+            background: rgba(11, 30, 42, 0.82);
+            border: 1px solid rgba(252, 248, 242, 0.15);
+            border-radius: 12px;
+            padding: 9px 13px;
         }
 
         .legend-left {
@@ -768,16 +1344,16 @@ st.markdown(
         }
 
         .legend-title {
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            font-family: 'Plus Jakarta Sans', sans-serif;
             font-size: 0.82rem;
             font-weight: 600;
-            color: #f8fafc;
+            color: #fcf8f2;
             line-height: 1.2;
         }
 
         .legend-sub {
             font-size: 0.7rem;
-            color: #94a3b8;
+            color: #9db7c9;
         }
 
         .legend-metrics {
@@ -789,23 +1365,24 @@ st.markdown(
         .legend-pct {
             font-size: 0.82rem;
             font-weight: 600;
-            color: #ffffff;
+            color: #fcf8f2;
         }
 
         .legend-val {
             font-size: 0.71rem;
-            color: #67e8f9;
+            color: #f0c987;
         }
 
         .recap-box {
-            background: linear-gradient(180deg, rgba(12, 18, 38, 0.95) 0%, rgba(8, 13, 28, 0.98) 100%);
-            border: 1px solid rgba(34, 211, 238, 0.24);
-            border-radius: 13px;
+            background: linear-gradient(180deg, rgba(16, 42, 58, 0.9) 0%, rgba(11, 29, 41, 0.95) 100%);
+            backdrop-filter: blur(8px);
+            border: 1px solid rgba(88, 180, 196, 0.32);
+            border-radius: 15px;
             padding: 13px 16px;
             margin-top: 8px;
             margin-bottom: 14px;
             font-size: 0.8rem;
-            color: #cbd5e1;
+            color: #dce7ef;
         }
 
         .recap-header {
@@ -814,9 +1391,9 @@ st.markdown(
             align-items: center;
             padding-bottom: 8px;
             margin-bottom: 8px;
-            border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+            border-bottom: 1px solid rgba(240, 201, 135, 0.18);
             font-family: 'JetBrains Mono', monospace;
-            color: #f8fafc;
+            color: #f0c987;
             font-weight: 600;
             font-size: 0.74rem;
         }
@@ -824,11 +1401,11 @@ st.markdown(
         .recap-item {
             margin: 5px 0;
             line-height: 1.45;
-            color: #94a3b8;
+            color: #dce7ef;
         }
 
         .recap-time {
-            color: #38bdf8;
+            color: #8ee5f2;
             font-family: 'JetBrains Mono', monospace;
             font-size: 0.74rem;
             font-weight: 600;
@@ -838,11 +1415,12 @@ st.markdown(
             padding: 12px 15px;
             margin-top: 8px;
             margin-bottom: 6px;
-            background: linear-gradient(135deg, rgba(15, 22, 46, 0.92) 0%, rgba(10, 15, 32, 0.96) 100%);
-            border: 1px solid rgba(139, 92, 246, 0.2);
-            border-radius: 12px;
+            background: linear-gradient(135deg, rgba(21, 51, 69, 0.88) 0%, rgba(13, 34, 47, 0.94) 100%);
+            border: 1px solid rgba(252, 248, 242, 0.18);
+            border-radius: 14px;
             font-size: 0.83rem;
             line-height: 1.55;
+            color: #fcf8f2;
         }
 
         .badge-pill {
@@ -856,155 +1434,221 @@ st.markdown(
         }
 
         .badge-resolved {
-            background: rgba(16, 185, 129, 0.16);
-            color: #34d399;
-            border: 1px solid rgba(16, 185, 129, 0.4);
+            background: rgba(88, 180, 196, 0.22);
+            color: #9cebf7;
+            border: 1px solid rgba(88, 180, 196, 0.48);
         }
 
         .badge-progress {
-            background: rgba(251, 191, 36, 0.16);
-            color: #fbbf24;
-            border: 1px solid rgba(251, 191, 36, 0.4);
+            background: rgba(240, 201, 135, 0.2);
+            color: #f7dba6;
+            border: 1px solid rgba(240, 201, 135, 0.45);
         }
 
         .badge-tba {
-            background: rgba(236, 72, 153, 0.16);
-            color: #f472b6;
-            border: 1px solid rgba(236, 72, 153, 0.4);
+            background: rgba(217, 72, 59, 0.24);
+            color: #ff9c92;
+            border: 1px solid rgba(217, 72, 59, 0.5);
         }
 
-        /* Form Inputs */
         .stTextArea textarea, .stTextInput input {
-            background: linear-gradient(180deg, #090f22 0%, #070c1b 100%) !important;
-            color: #f1f5f9 !important;
-            border: 1px solid rgba(139, 92, 246, 0.3) !important;
-            border-radius: 12px !important;
+            background: linear-gradient(180deg, rgba(10, 27, 38, 0.92) 0%, rgba(8, 21, 30, 0.96) 100%) !important;
+            color: #fcf8f2 !important;
+            border: 1px solid rgba(252, 248, 242, 0.24) !important;
+            border-radius: 14px !important;
             font-family: 'JetBrains Mono', monospace !important;
             font-size: 0.77rem !important;
-            box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.35);
+            box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.3);
         }
 
         .stTextArea textarea:focus, .stTextInput input:focus {
-            border-color: #22d3ee !important;
-            box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.25), 0 0 18px rgba(124, 58, 237, 0.2) !important;
+            border-color: #58b4c4 !important;
+            box-shadow: 0 0 0 2px rgba(88, 180, 196, 0.28), 0 0 16px rgba(217, 72, 59, 0.16) !important;
         }
 
-        /* Output Terminal */
-        [data-testid="stCodeBlock"] pre {
-            background: linear-gradient(180deg, #070b18 0%, #050812 100%) !important;
-            border: 1px solid rgba(34, 211, 238, 0.3) !important;
-            border-radius: 14px !important;
+        [data-testid="stCode"],
+        [data-testid="stCodeBlock"],
+        [data-testid="stCode"] > div,
+        [data-testid="stCodeBlock"] > div {
+            background: transparent !important;
+            border-radius: 16px !important;
+        }
+
+        [data-testid="stCode"] pre,
+        [data-testid="stCodeBlock"] pre,
+        .stCode pre {
+            background: linear-gradient(155deg, rgba(20, 50, 68, 0.92) 0%, rgba(12, 31, 43, 0.96) 62%, rgba(44, 28, 34, 0.92) 100%) !important;
+            background-color: #112b3b !important;
+            border: 1px solid rgba(252, 248, 242, 0.28) !important;
+            border-top: 2px solid rgba(217, 72, 59, 0.65) !important;
+            border-radius: 16px !important;
+            padding: 16px 18px !important;
             font-family: 'JetBrains Mono', monospace !important;
-            font-size: 0.75rem !important;
-            line-height: 1.62 !important;
-            color: #e2e8f0 !important;
-            box-shadow: 0 10px 28px rgba(0, 0, 0, 0.4), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+            font-size: 0.76rem !important;
+            line-height: 1.65 !important;
+            color: #fcf8f2 !important;
+            box-shadow: 0 14px 34px rgba(0, 0, 0, 0.38), inset 0 1px 0 rgba(252, 248, 242, 0.14) !important;
         }
 
-        /* Modern IT Gradient Action Buttons */
+        [data-testid="stCode"] pre code,
+        [data-testid="stCodeBlock"] pre code,
+        .stCode pre code {
+            background: transparent !important;
+            color: #fcf8f2 !important;
+            font-family: 'JetBrains Mono', monospace !important;
+        }
+
+        [data-testid="stCode"] button,
+        [data-testid="stCodeBlock"] button,
+        [data-testid="stCodeCopyButton"] {
+            background: rgba(24, 58, 78, 0.9) !important;
+            border: 1px solid rgba(252, 248, 242, 0.32) !important;
+            color: #fcf8f2 !important;
+            border-radius: 9px !important;
+        }
+
+        [data-testid="stCode"] button:hover,
+        [data-testid="stCodeBlock"] button:hover,
+        [data-testid="stCodeCopyButton"]:hover {
+            background: rgba(217, 72, 59, 0.45) !important;
+            border-color: #fcf8f2 !important;
+            color: #ffffff !important;
+        }
+
         div.stButton > button {
-            border-radius: 11px !important;
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif !important;
+            border-radius: 12px !important;
+            font-family: 'Plus Jakarta Sans', sans-serif !important;
             font-weight: 600 !important;
             font-size: 0.82rem !important;
-            border: 1px solid rgba(139, 92, 246, 0.35) !important;
-            background: linear-gradient(135deg, rgba(24, 33, 68, 0.94) 0%, rgba(14, 21, 46, 0.96) 100%) !important;
-            color: #e2e8f0 !important;
-            box-shadow: 0 6px 16px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(255, 255, 255, 0.07) !important;
+            border: 1px solid rgba(252, 248, 242, 0.24) !important;
+            background: linear-gradient(145deg, rgba(24, 58, 78, 0.9) 0%, rgba(13, 34, 47, 0.95) 100%) !important;
+            color: #fcf8f2 !important;
+            box-shadow: 0 6px 16px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(252, 248, 242, 0.12) !important;
             transition: all 0.18s ease !important;
         }
 
         div.stButton > button:hover {
-            border-color: #22d3ee !important;
-            background: linear-gradient(135deg, rgba(124, 58, 237, 0.35) 0%, rgba(6, 182, 212, 0.28) 100%) !important;
+            border-color: #f0c987 !important;
+            background: linear-gradient(135deg, rgba(36, 111, 133, 0.48) 0%, rgba(217, 72, 59, 0.34) 100%) !important;
             color: #ffffff !important;
-            box-shadow: 0 8px 22px rgba(34, 211, 238, 0.25) !important;
+            box-shadow: 0 8px 22px rgba(0, 0, 0, 0.32) !important;
             transform: translateY(-1px);
         }
 
         div.stButton > button[kind="primary"] {
-            background: linear-gradient(90deg, #7c3aed 0%, #4f46e5 48%, #06b6d4 100%) !important;
-            color: #ffffff !important;
-            font-family: 'Space Grotesk', sans-serif !important;
+            background: linear-gradient(95deg, #246f85 0%, #318ba3 45%, #d9483b 100%) !important;
+            color: #fcf8f2 !important;
+            font-family: 'Plus Jakarta Sans', sans-serif !important;
             font-weight: 700 !important;
-            font-size: 0.77rem !important;
+            font-size: 0.82rem !important;
             letter-spacing: 0.02em;
-            border: 1px solid rgba(165, 243, 252, 0.55) !important;
-            padding: 0.56rem 1.1rem !important;
-            box-shadow: 0 12px 30px rgba(124, 58, 237, 0.42), 0 0 20px rgba(6, 182, 212, 0.28) !important;
+            border: 1px solid rgba(252, 248, 242, 0.65) !important;
+            padding: 0.58rem 1.15rem !important;
+            box-shadow: 0 12px 28px rgba(0, 0, 0, 0.36), 0 0 18px rgba(217, 72, 59, 0.3) !important;
         }
 
         div.stButton > button[kind="primary"]:hover {
-            filter: brightness(1.1);
-            box-shadow: 0 14px 34px rgba(6, 182, 212, 0.45) !important;
+            filter: brightness(1.08);
+            box-shadow: 0 14px 32px rgba(217, 72, 59, 0.42) !important;
         }
 
         [data-testid="stDownloadButton"] > button {
-            border-radius: 11px !important;
-            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif !important;
+            border-radius: 12px !important;
+            font-family: 'Plus Jakarta Sans', sans-serif !important;
             font-weight: 600 !important;
             font-size: 0.82rem !important;
-            background: linear-gradient(135deg, rgba(24, 33, 68, 0.94) 0%, rgba(14, 21, 46, 0.96) 100%) !important;
-            border: 1px solid rgba(34, 211, 238, 0.35) !important;
-            color: #e2e8f0 !important;
+            background: linear-gradient(145deg, rgba(24, 58, 78, 0.9) 0%, rgba(13, 34, 47, 0.95) 100%) !important;
+            border: 1px solid rgba(88, 180, 196, 0.38) !important;
+            color: #fcf8f2 !important;
         }
 
         [data-testid="stDownloadButton"] > button:hover {
-            border-color: #22d3ee !important;
-            background: linear-gradient(135deg, rgba(6, 182, 212, 0.28) 0%, rgba(124, 58, 237, 0.28) 100%) !important;
+            border-color: #f0c987 !important;
+            background: linear-gradient(135deg, rgba(36, 111, 133, 0.44) 0%, rgba(217, 72, 59, 0.3) 100%) !important;
             color: #ffffff !important;
         }
 
+        .main [data-testid="stExpander"],
+        section.main [data-testid="stExpander"],
+        [data-testid="stAppViewContainer"] section.main [data-testid="stExpander"],
         [data-testid="stExpander"] {
-            background: linear-gradient(180deg, rgba(15, 22, 46, 0.9) 0%, rgba(10, 15, 32, 0.94) 100%) !important;
-            border: 1px solid rgba(139, 92, 246, 0.24) !important;
-            border-radius: 14px !important;
+            background: linear-gradient(135deg, rgba(21, 51, 69, 0.9) 0%, rgba(12, 31, 43, 0.95) 100%) !important;
+            border: 1px solid rgba(252, 248, 242, 0.24) !important;
+            border-radius: 15px !important;
+            box-shadow: 0 10px 26px rgba(0, 0, 0, 0.3), inset 0 1px 0 rgba(252, 248, 242, 0.12) !important;
+            overflow: hidden !important;
         }
-        [data-testid="stSidebar"] [data-testid="stExpander"] {
+
+        [data-testid="stExpander"] > details,
+        [data-testid="stExpander"] details {
+            background: transparent !important;
+            background-color: transparent !important;
+            border: none !important;
+        }
+
+        [data-testid="stExpander"] > details > summary,
+        [data-testid="stExpander"] details > summary {
+            background: linear-gradient(95deg, rgba(24, 58, 78, 0.92) 0%, rgba(15, 39, 54, 0.94) 70%, rgba(62, 34, 40, 0.88) 100%) !important;
+            background-color: #143548 !important;
+            color: #fcf8f2 !important;
+            border-bottom: 1px solid rgba(252, 248, 242, 0.14) !important;
+            padding: 0.72rem 1rem !important;
+            font-family: 'Plus Jakarta Sans', sans-serif !important;
+            font-weight: 600 !important;
+            transition: all 0.2s ease !important;
+        }
+
+        [data-testid="stExpander"] > details > summary:hover,
+        [data-testid="stExpander"] details > summary:hover {
+            background: linear-gradient(95deg, rgba(34, 82, 108, 0.94) 0%, rgba(20, 50, 68, 0.96) 70%, rgba(88, 41, 45, 0.9) 100%) !important;
+            color: #fcf8f2 !important;
+        }
+
+        [data-testid="stExpander"] > details > summary p,
+        [data-testid="stExpander"] details > summary p,
+        [data-testid="stExpander"] > details > summary span,
+        [data-testid="stExpander"] details > summary span {
+            color: #fcf8f2 !important;
+            font-weight: 600 !important;
+        }
+
+        [data-testid="stExpander"] > details > summary svg,
+        [data-testid="stExpander"] details > summary svg {
+            fill: #f0c987 !important;
+            color: #f0c987 !important;
+        }
+
+        [data-testid="stExpander"] [data-testid="stExpanderDetails"] {
+            background: rgba(11, 29, 41, 0.92) !important;
+            padding: 0.9rem 1rem !important;
+        }
+
+        [data-testid="stSidebar"] [data-testid="stExpander"],
+        [data-testid="stSidebar"] [data-testid="stExpander"] > details {
             background: transparent !important;
             border: none !important;
             border-radius: 0 !important;
+            box-shadow: none !important;
         }
 
-        /* Refined Neon Accent Hierarchy */
-        .cmd-topbar {
-            background: linear-gradient(125deg, rgba(16, 37, 96, 0.92) 0%, rgba(28, 22, 82, 0.92) 55%, rgba(62, 22, 86, 0.90) 100%) !important;
-            border: 1px solid rgba(96, 165, 250, 0.42) !important;
-            box-shadow: 0 14px 34px rgba(5, 10, 30, 0.6), 0 0 24px rgba(124, 58, 237, 0.22) !important;
-        }
-        .pane-banner {
-            background: linear-gradient(90deg, rgba(18, 34, 82, 0.88) 0%, rgba(11, 17, 36, 0.92) 72%) !important;
-            border: 1px solid rgba(96, 165, 250, 0.28) !important;
-            border-left: 4px solid #38bdf8 !important;
-        }
-        .pane-banner-right {
-            border-left: 4px solid #a855f7 !important;
-        }
-        .pane-banner-purple {
-            border-left: 4px solid #ec4899 !important;
-        }
-        .param-group-card {
-            background: rgba(10, 16, 34, 0.72) !important;
-            border: 1px solid rgba(148, 163, 184, 0.16) !important;
-            box-shadow: 0 6px 18px rgba(0, 0, 0, 0.24) !important;
-        }
-        div[role="radiogroup"] > label:has(input:checked),
-        [data-testid="stCheckbox"] > label:has(input:checked) {
-            background: linear-gradient(135deg, rgba(37, 99, 235, 0.45) 0%, rgba(124, 58, 237, 0.42) 60%, rgba(219, 39, 119, 0.35) 100%) !important;
-            border: 1px solid rgba(125, 211, 252, 0.72) !important;
-            box-shadow: 0 0 14px rgba(99, 102, 241, 0.32) !important;
-        }
-        div.stButton > button[kind="primary"] {
-            background: linear-gradient(90deg, #2563eb 0%, #7c3aed 55%, #db2777 100%) !important;
-            border: 1px solid rgba(147, 197, 253, 0.65) !important;
-            color: #ffffff !important;
-            box-shadow: 0 10px 26px rgba(79, 70, 229, 0.38), 0 0 18px rgba(219, 39, 119, 0.24) !important;
-        }
-        .kpi-card-glow {
-            background: linear-gradient(145deg, rgba(37, 99, 235, 0.42) 0%, rgba(109, 40, 217, 0.45) 55%, rgba(190, 24, 93, 0.35) 100%) !important;
-            border: 1px solid rgba(244, 114, 182, 0.52) !important;
+        [data-testid="stSidebar"] [data-testid="stExpander"] > details > summary,
+        [data-testid="stSidebar"] [data-testid="stExpander"] details > summary {
+            background: rgba(18, 46, 63, 0.85) !important;
+            border: 1px solid rgba(240, 201, 135, 0.24) !important;
+            border-radius: 12px !important;
+            padding: 0 0.92rem !important;
         }
 
+        [data-testid="stSidebar"] [data-testid="stExpander"] > details > summary:hover,
+        [data-testid="stSidebar"] [data-testid="stExpander"] details > summary:hover {
+            background: rgba(36, 111, 133, 0.36) !important;
+            border-color: rgba(240, 201, 135, 0.55) !important;
+        }
+
+        [data-testid="stSidebar"] [data-testid="stExpander"] [data-testid="stExpanderDetails"] {
+            background: transparent !important;
+            padding: 0.35rem 0 0.2rem 0 !important;
+        }
     </style>
     """,
     unsafe_allow_html=True,
@@ -1095,13 +1739,13 @@ def _build_donut_pie_svg(
         return f"""
         <svg width="180" height="180" viewBox="0 0 180 180">
             <circle cx="{cx}" cy="{cy}" r="{radius}" fill="none" stroke="rgba(148,163,184,0.18)" stroke-width="22" />
-            <text x="{cx}" y="{cy - 4}" text-anchor="middle" fill="#ffffff" font-family="Space Grotesk, sans-serif" font-size="22" font-weight="700">0</text>
-            <text x="{cx}" y="{cy + 15}" text-anchor="middle" fill="#94a3b8" font-family="JetBrains Mono, monospace" font-size="9" letter-spacing="1">{center_label}</text>
+            <text x="{cx}" y="{cy - 4}" text-anchor="middle" fill="#fcf8f2" font-family="Playfair Display, Georgia, serif" font-size="22" font-weight="700">0</text>
+            <text x="{cx}" y="{cy + 15}" text-anchor="middle" fill="#9db7c9" font-family="JetBrains Mono, monospace" font-size="9" letter-spacing="1">{center_label}</text>
         </svg>
         """
 
     segments_svg = [
-        f'<circle cx="{cx}" cy="{cy}" r="{radius}" fill="none" stroke="rgba(30,41,59,0.55)" stroke-width="22" />'
+        f'<circle cx="{cx}" cy="{cy}" r="{radius}" fill="none" stroke="rgba(22,48,64,0.65)" stroke-width="22" />'
     ]
     cumulative = 0.0
     for label, val, color_hex, _sub in slices:
@@ -1120,10 +1764,10 @@ def _build_donut_pie_svg(
         cumulative += frac
 
     segments_svg.append(
-        f'<text x="{cx}" y="{cy - 4}" text-anchor="middle" fill="#ffffff" font-family="Space Grotesk, sans-serif" font-size="23" font-weight="700">{total_val}</text>'
+        f'<text x="{cx}" y="{cy - 4}" text-anchor="middle" fill="#fcf8f2" font-family="Playfair Display, Georgia, serif" font-size="23" font-weight="700">{total_val}</text>'
     )
     segments_svg.append(
-        f'<text x="{cx}" y="{cy + 15}" text-anchor="middle" fill="#67e8f9" font-family="JetBrains Mono, monospace" font-size="9" font-weight="700" letter-spacing="1">{center_label}</text>'
+        f'<text x="{cx}" y="{cy + 15}" text-anchor="middle" fill="#f0c987" font-family="JetBrains Mono, monospace" font-size="9" font-weight="700" letter-spacing="1">{center_label}</text>'
     )
 
     return f'<svg width="180" height="180" viewBox="0 0 180 180">{"".join(segments_svg)}</svg>'
@@ -1386,7 +2030,6 @@ history_items = load_history()
 history_count = len(history_items)
 analytics_summary = compute_history_analytics(history_items, today_str)
 
-# Left Sidebar Navigation & Command Bar
 with st.sidebar:
     st.markdown(
         """
@@ -1500,7 +2143,7 @@ with st.sidebar:
             </div>
             <div class="sb-status-row">
                 <span>Tim Utama</span>
-                <span style="font-family:'JetBrains Mono',monospace; font-weight:700; color:#67e8f9;">{active_team_lbl}</span>
+                <span style="font-family:'JetBrains Mono',monospace; font-weight:700; color:#8ee5f2;">{active_team_lbl}</span>
             </div>
             <div class="sb-status-row">
                 <span>Status Laporan</span>
@@ -1521,20 +2164,23 @@ with st.sidebar:
             </div>
             <div class="sb-status-row">
                 <span>Zona Waktu</span>
-                <span style="font-family:'JetBrains Mono',monospace; color:#f8fafc;">WIB (UTC+7)</span>
+                <span style="font-family:'JetBrains Mono',monospace; color:#fcf8f2;">WIB (UTC+7)</span>
             </div>
             <div class="sb-status-row">
                 <span>Tanggal Aktif</span>
-                <span style="font-family:'JetBrains Mono',monospace; color:#67e8f9;">{today_str}</span>
+                <span style="font-family:'JetBrains Mono',monospace; color:#8ee5f2;">{today_str}</span>
             </div>
             <div class="sb-status-row">
                 <span>Laporan Hari Ini</span>
-                <span style="font-family:'JetBrains Mono',monospace; color:#f472b6;">{analytics_summary["today_count"]} laporan</span>
+                <span style="font-family:'JetBrains Mono',monospace; color:#ff9c92;">{analytics_summary["today_count"]} laporan</span>
             </div>
             <div class="sb-status-row">
                 <span>Total Arsip</span>
-                <span style="font-family:'JetBrains Mono',monospace; color:#c4b5fd;">{history_count} tersimpan</span>
+                <span style="font-family:'JetBrains Mono',monospace; color:#f0c987;">{history_count} tersimpan</span>
             </div>
+        </div>
+        <div style="margin-top:14px; padding:12px 14px; border-radius:14px; background:rgba(13,34,47,0.88); border:1px solid rgba(252,248,242,0.18); text-align:center;">
+            <div style="font-family:'Playfair Display',Georgia,serif; font-style:italic; font-size:0.86rem; color:#fcf8f2;">Track swiftly. Resolve clearly.</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -1575,9 +2221,8 @@ if st.session_state.active_workspace == "Incident Studio":
             unsafe_allow_html=True,
         )
 
-        st.markdown('<div class="param-group-card"><div class="field-label">Mode Laporan</div>', unsafe_allow_html=True)
+        st.markdown('<div class="param-group-card"><div class="field-label">Mode Laporan</div></div>', unsafe_allow_html=True)
         mode = st.radio("Mode Laporan", ["CREATE", "UPDATE"], key="mode_radio", horizontal=True, label_visibility="collapsed")
-        st.markdown("</div>", unsafe_allow_html=True)
 
         def _on_issue_team_change():
             tm = st.session_state.get("issue_team", "DLO")
@@ -1585,16 +2230,15 @@ if st.session_state.active_workspace == "Incident Studio":
             st.session_state.att_dvo = (tm == "DVO")
             st.session_state.att_dto = (tm == "DTO")
 
-        st.markdown('<div class="param-group-card"><div class="field-label">Tim Utama Issue (Divisi DLO / DVO / DTO)</div>', unsafe_allow_html=True)
+        st.markdown('<div class="param-group-card"><div class="field-label">Tim (DLO / DVO / DTO)</div></div>', unsafe_allow_html=True)
         issue_team = st.radio(
-            "Tim Utama Issue",
+            "Tim (DLO / DVO / DTO)",
             ["DLO", "DVO", "DTO"],
             key="issue_team",
             on_change=_on_issue_team_change,
             horizontal=True,
             label_visibility="collapsed",
         )
-        st.markdown("</div>", unsafe_allow_html=True)
 
         if st.session_state.last_room_team != issue_team or not st.session_state.assigned_teams_room:
             st.session_state.assigned_teams_room = pick_random_unused_room(issue_team, today_str)
@@ -1612,7 +2256,7 @@ if st.session_state.active_workspace == "Incident Studio":
                 st.session_state.assigned_teams_room = pick_random_unused_room(issue_team, today_str)
                 st.rerun()
 
-        st.markdown('<div class="param-group-card"><div class="field-label">Jenis Job (Opsional)</div>', unsafe_allow_html=True)
+        st.markdown('<div class="param-group-card"><div class="field-label">Jenis Job (Opsional)</div></div>', unsafe_allow_html=True)
         job_frequency = st.radio(
             "Jenis Job",
             ["Tidak Ditampilkan", "Daily", "Monthly"],
@@ -1620,9 +2264,8 @@ if st.session_state.active_workspace == "Incident Studio":
             horizontal=True,
             label_visibility="collapsed",
         )
-        st.markdown("</div>", unsafe_allow_html=True)
 
-        st.markdown('<div class="param-group-card"><div class="field-label">Attendence Team &amp; Deployment</div>', unsafe_allow_html=True)
+        st.markdown('<div class="param-group-card"><div class="field-label">Attendence Team &amp; Deployment</div></div>', unsafe_allow_html=True)
         att_cols = st.columns(3)
         attendence_teams = []
         with att_cols[0]:
@@ -1643,9 +2286,8 @@ if st.session_state.active_workspace == "Incident Studio":
                 key="ba_confluence_link",
                 placeholder="https://confluence.../BA-Deployment-...",
             )
-        st.markdown("</div>", unsafe_allow_html=True)
 
-        st.markdown('<div class="param-group-card"><div class="field-label">Kontrol Waktu &amp; Status Penyelesaian</div>', unsafe_allow_html=True)
+        st.markdown('<div class="param-group-card"><div class="field-label">Kontrol Waktu &amp; Status Penyelesaian</div></div>', unsafe_allow_html=True)
         opt_cols = st.columns([1.25, 0.75])
         with opt_cols[0]:
             use_detected_time = st.toggle(
@@ -1664,7 +2306,7 @@ if st.session_state.active_workspace == "Incident Studio":
             if not st.session_state.resolved_auto_ts:
                 st.session_state.resolved_auto_ts = now_wib_str("%d/%m/%Y %H:%M")
 
-            st.markdown('<div class="field-label" style="margin-top:10px;">Waktu Incident Resolved (WIB)</div>', unsafe_allow_html=True)
+            st.markdown('<div class="param-group-card"><div class="field-label">Waktu Incident Resolved (WIB)</div></div>', unsafe_allow_html=True)
             res_mode_cols = st.columns([2.7, 1.3])
             with res_mode_cols[0]:
                 resolved_time_mode = st.radio(
@@ -1688,9 +2330,8 @@ if st.session_state.active_workspace == "Incident Studio":
                     key="resolved_manual_input",
                     placeholder="Contoh: 19:55 atau 07/12/2026 19:55",
                 )
-        st.markdown("</div>", unsafe_allow_html=True)
 
-        st.markdown('<div class="param-group-card"><div class="field-label">Incident Severity</div>', unsafe_allow_html=True)
+        st.markdown('<div class="param-group-card"><div class="field-label">Incident Severity</div></div>', unsafe_allow_html=True)
         selected_severity = st.radio(
             "Severity",
             ["Otomatis", "P1 (Critical)", "P2 (High)", "P3 (Medium)"],
@@ -1698,7 +2339,6 @@ if st.session_state.active_workspace == "Incident Studio":
             horizontal=True,
             label_visibility="collapsed",
         )
-        st.markdown("</div>", unsafe_allow_html=True)
 
         if mode == "CREATE":
             st.info("Mode **CREATE**: Susun laporan incident baru dari poin temuan mentah.", icon="🆕")
@@ -1739,7 +2379,7 @@ if st.session_state.active_workspace == "Incident Studio":
             height=220,
             placeholder=(
                 "Ketik tiap poin diawali tanda '-' (contoh: - koordinasi sama CPO dan RCO...)\n"
-                "Tim divisi (DVO/DTO/DLO) mengikuti checklist, dan kode tim 3 huruf kapital (seperti CPO, RCO, RER, CRO) otomatis masuk ke Attendence."
+                "Tim divisi (DVO/DTO/DLO; kata DBA diarahkan ke DTO) mengikuti checklist, dan kode tim 3 huruf kapital (seperti CPO, RCO, RER, CRO) otomatis masuk ke Attendence."
             ),
         )
 
@@ -1808,13 +2448,25 @@ if st.session_state.active_workspace == "Incident Studio":
                             impact_deployment=impact_deployment,
                             ba_confluence_link=ba_confluence_link,
                         )
-                        st.session_state.generated_output = format_report_header(raw_report, mark_resolved)
+                        st.session_state.generated_output = post_process_incident_report(
+                            raw_report,
+                            raw_points=raw_points,
+                            issue_team=issue_team,
+                            mark_resolved=mark_resolved,
+                            job_frequency=job_frequency,
+                        )
                         st.success("Laporan berhasil dibuat! Klik **Simpan ke History File** jika ingin menyimpannya.", icon="✅")
                     except Exception as e:
                         st.error(f"Gagal membuat laporan: {e}", icon="❌")
 
         if st.session_state.generated_output:
-            displayed_output = format_report_header(st.session_state.generated_output, mark_resolved)
+            displayed_output = post_process_incident_report(
+                st.session_state.generated_output,
+                raw_points=raw_points,
+                issue_team=issue_team,
+                mark_resolved=mark_resolved,
+                job_frequency=job_frequency,
+            )
             st.caption("Salin langsung dari pojok kanan atas blok laporan atau unduh file teks:")
             st.code(displayed_output, language="text")
 
@@ -1877,7 +2529,7 @@ if st.session_state.active_workspace == "Incident Studio":
                 for idx, item in enumerate(history_items[:10]):
                     st.markdown(
                         f'<div class="archive-row"><b>#{idx + 1}. {item.get("title", "Incident")}</b><br/>'
-                        f'<span style="color:#94a3b8;">Tanggal: <code>{item.get("date", "-")}</code> · Tim: <code>{item.get("team", "-")}</code> · Room: <code>{item.get("teams_room", "-")}</code></span></div>',
+                        f'<span style="color:#9db7c9;">Tanggal: <code>{item.get("date", "-")}</code> · Tim: <code>{item.get("team", "-")}</code> · Room: <code>{item.get("teams_room", "-")}</code></span></div>',
                         unsafe_allow_html=True,
                     )
                     row_btns = st.columns([2, 1])
@@ -1969,9 +2621,9 @@ else:
 
     with chart_cols[0]:
         team_slices = [
-            ("DLO", analytics["team_counts"]["DLO"], "#a855f7", "Pipeline & Job Operation"),
-            ("DVO", analytics["team_counts"]["DVO"], "#22d3ee", "Data Service & BI Operation"),
-            ("DTO", analytics["team_counts"]["DTO"], "#ec4899", "Platform, DB & Partner Support"),
+            ("DLO", analytics["team_counts"]["DLO"], "#58b4c4", "Pipeline & Job Operation"),
+            ("DVO", analytics["team_counts"]["DVO"], "#f0c987", "Data Service & BI Operation"),
+            ("DTO", analytics["team_counts"]["DTO"], "#d9483b", "Platform, DB & Partner Support"),
         ]
         st.markdown(
             _build_pie_panel_html(
@@ -1985,9 +2637,9 @@ else:
 
     with chart_cols[1]:
         domain_slices = [
-            ("DTO · Informatica, Cloudera, Kafka", analytics["domain_counts"]["DTO"], "#38bdf8", "Platform, DB & Partner Stack"),
-            ("DVO · Tableau, BRISIM, Datahub", analytics["domain_counts"]["DVO"], "#8b5cf6", "Microservice & Reporting"),
-            ("DLO · Job Daily & Monthly", analytics["domain_counts"]["DLO"], "#10b981", "Scheduled & Batch Pipelines"),
+            ("DTO · Informatica, Cloudera, Kafka", analytics["domain_counts"]["DTO"], "#d9483b", "Platform, DB & Partner Stack"),
+            ("DVO · Tableau, BRISIM, Datahub", analytics["domain_counts"]["DVO"], "#f0c987", "Microservice & Reporting"),
+            ("DLO · Job Daily & Monthly", analytics["domain_counts"]["DLO"], "#58b4c4", "Scheduled & Batch Pipelines"),
         ]
         st.markdown(
             _build_pie_panel_html(
@@ -2073,7 +2725,7 @@ else:
                 f"""
                 <div class="archive-row">
                     <div>{status_badge}{tba_badge} <b>{item.get("title", "Incident")}</b></div>
-                    <div style="color:#94a3b8; margin-top:4px;">
+                    <div style="color:#9db7c9; margin-top:4px;">
                         Tanggal: <code>{item.get("date", "-")}</code> ·
                         Disimpan: <code>{item.get("saved_at", "-")}</code> ·
                         Tim: <code>{item.get("team", "-")}</code> ·
